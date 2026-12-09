@@ -1851,7 +1851,8 @@ async function serveImpl(
     }
   }
 
-  function write(output: Output) {
+  // `custom` is false for buffered streams: their data is the array of chunks, not the output.
+  function write(output: Output, custom = true) {
     if (filterPaths && output.ok && output.data != null)
       output = { ...output, data: Filter.apply(output.data, filterPaths) }
     if (noticeCta) {
@@ -1877,7 +1878,9 @@ async function serveImpl(
     const cta = output.meta.cta
     if (human && !fullOutput) {
       if (output.ok && output.data != null && renderOutput) {
-        const t = truncate(render?.(output.data) ?? Formatter.format(output.data, format))
+        const t = truncate(
+          (custom ? render?.(output.data) : undefined) ?? Formatter.format(output.data, format),
+        )
         writeln(t.text)
       } else if (!output.ok) writeln(formatHumanError(output.error))
       if (cta) writeln(formatHumanCta(cta))
@@ -2152,7 +2155,7 @@ async function serveImpl(
       renderOutput,
       fullOutput,
       truncate,
-      write,
+      write: (output) => write(output, false),
       writeln,
       exit,
     })

@@ -4678,6 +4678,31 @@ describe('render', () => {
     `)
   })
 
+  test('a buffered stream writes its chunks without render', async () => {
+    const cli = Cli.create('test')
+    cli.command('stream', {
+      format: 'json',
+      render: () => 'rendered',
+      async *run() {
+        yield { n: 1 }
+        yield { n: 2 }
+      },
+    })
+
+    const { output } = await serve(cli, ['stream'])
+    expect(output).not.toContain('rendered')
+    expect(JSON.parse(output)).toMatchInlineSnapshot(`
+      [
+        {
+          "n": 1,
+        },
+        {
+          "n": 2,
+        },
+      ]
+    `)
+  })
+
   test('renders the root command of a leaf CLI', async () => {
     const cli = Cli.create('test', { render: () => 'pong', run: () => ({ pong: true }) })
 

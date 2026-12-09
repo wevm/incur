@@ -1439,6 +1439,16 @@ const painted = Cli.create('painted', { update: false, sync: false })
     render: () => undefined,
     run: () => ({ pong: true }),
   })
+  // A buffered stream's data is the array of chunks, so render never sees it.
+  .command('stream', {
+    description: 'Buffered stream',
+    format: 'json',
+    render: () => 'rendered',
+    async *run() {
+      yield { n: 1 }
+      yield { n: 2 }
+    },
+  })
 
 const paintedleaf = Cli.create('paintedleaf', {
   render: () => 'pong',
