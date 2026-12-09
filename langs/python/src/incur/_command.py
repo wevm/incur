@@ -41,6 +41,10 @@ CE = TypeVar("CE", default=Any)
 #: Where a command's output may appear: everywhere, or only to agents.
 OutputPolicy = Literal["all", "agent-only"]
 
+#: Renders a command's data, as JSON, for a person at a terminal, in place of the default format.
+#: Returns `None` to fall back to the default format.
+Render = Callable[[Any], "str | None"]
+
 
 @dataclass
 class Context(Generic[A, O, E, V, G]):
@@ -194,6 +198,7 @@ class Command:
     options: Type | None = None
     output: Type | None = None
     output_policy: OutputPolicy | None = None
+    render: Render | None = None
     usage: list[Usage] = field(default_factory=list[Usage])
     mcp: ToolMeta | None = None
     mcp_enabled: bool = True

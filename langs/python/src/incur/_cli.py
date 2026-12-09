@@ -50,6 +50,7 @@ from ._command import (
     MiddlewareContext,
     Outcome,
     OutputPolicy,
+    Render,
     Stream,
     Success,
     execute,
@@ -356,6 +357,7 @@ class Cli(Generic[_T_co]):
         middleware: Sequence[Middleware] = (),
         output: object = None,
         output_policy: OutputPolicy | None = None,
+        render: Render | None = None,
         usage: Sequence[Usage] = (),
     ) -> Callable[[_F], _F]:
         """Registers the decorated function as a command handler.
@@ -377,6 +379,10 @@ class Cli(Generic[_T_co]):
             middleware: Middleware that runs after CLI and group middleware.
             output: The output type: a schema class, `str`, `Any`, and so on.
             output_policy: Where the output may appear.
+            render: Renders the data, as JSON, for a person at a terminal, in place of the default
+                format. incur calls it only when stdout is a TTY and no `--format`, `--json`, or
+                `--filter-output` applies. Agents, MCP clients, and explicit formats receive the
+                data itself. Return `None` to fall back to the default format.
             usage: Alternative usage lines.
         """
         # Annotations may name classes local to the declaring function.
@@ -395,6 +401,7 @@ class Cli(Generic[_T_co]):
                 middleware=list(middleware),
                 output=type_of(output, f"{name} output") if output is not None else None,
                 output_policy=output_policy,
+                render=render,
                 usage=list(usage),
                 mcp=mcp.meta() if mcp else None,
                 mcp_enabled=mcp is not False,
@@ -505,6 +512,7 @@ class Cli(Generic[_T_co]):
         format: Format | None = None,
         hint: str | None = None,
         output: object = None,
+        render: Render | None = None,
         usage: Sequence[Usage] = (),
     ) -> Callable[[_F], _F]:
         """Registers the decorated function as the root command, run when no subcommand matches.
@@ -522,6 +530,7 @@ class Cli(Generic[_T_co]):
                 format=format,
                 hint=hint,
                 output=type_of(output, f"{self.name} output") if output is not None else None,
+                render=render,
                 usage=list(usage),
             )
             return fn
@@ -1108,6 +1117,7 @@ class _Output:
     human: bool
     filter: list[list[_filter.Segment]] | None
     render: bool
+    renderer: Render | None
 
 
 class _Run:
@@ -1387,6 +1397,10 @@ class _Run:
             human=human,
             filter=flags.filter_output,
             render=not (human and policy == "agent-only"),
+            # A filter reshapes the data, so only the default format renders it.
+            renderer=resolved.command.render
+            if isinstance(resolved, Resolved) and flags.filter_output is None
+            else None,
         )
 
         if isinstance(resolved, NotFound):
@@ -2125,7 +2139,8 @@ class _Run:
         if output.human and not flags.full_output:
             if ok:
                 if not isinstance(body, Missing) and body is not None and output.render:
-                    self.writeln(self.truncate(flags, text)[0])
+                    rendered = output.renderer(body) if output.renderer is not None else None
+                    self.writeln(self.truncate(flags, text if rendered is None else rendered)[0])
             else:
                 assert isinstance(body, dict)
                 hint = body.get("hint")

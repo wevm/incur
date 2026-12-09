@@ -1575,6 +1575,8 @@ struct Output<'f> {
     filter: Option<Vec<Vec<filter::Segment>>>,
     /// Whether data renders for this consumer.
     render: bool,
+    /// The command's human renderer, unless a filter reshapes the data.
+    renderer: Option<command::Render>,
 }
 
 impl Run<'_, '_> {
@@ -1975,6 +1977,13 @@ impl Run<'_, '_> {
             human,
             filter: flags.filter_output.clone(),
             render: !(human && policy == Some(OutputPolicy::AgentOnly)),
+            // A filter reshapes the data, so only the default format renders it.
+            renderer: match &resolved {
+                Resolved::Command { command, .. } if flags.filter_output.is_none() => {
+                    command.render.clone()
+                }
+                _ => None,
+            },
         };
 
         match resolved {
@@ -3263,7 +3272,12 @@ impl Run<'_, '_> {
         if output.human && !flags.full_output {
             if ok {
                 if let Some(data) = body.as_ref().filter(|d| !d.is_null() && output.render) {
-                    let text = Self::truncate(flags, &formatter::format(data, format)).0;
+                    let text = output
+                        .renderer
+                        .as_ref()
+                        .and_then(|render| render(data))
+                        .unwrap_or_else(|| formatter::format(data, format));
+                    let text = Self::truncate(flags, &text).0;
                     self.writeln(&text);
                 }
             } else if let Some(error) = &body {

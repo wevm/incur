@@ -1092,6 +1092,8 @@ const Output = struct {
     filter: ?[]const filter.Path,
     /// Whether data renders for this consumer.
     render: bool,
+    /// The command's renderer for human output, or null for the default format.
+    renderer: ?command.Render = null,
 };
 
 /// A handler's data and suggested commands, or a failure.
@@ -1930,7 +1932,10 @@ const Run = struct {
         }
         if (output.human and !flags.full_output) {
             if (ok) {
-                if (body) |data| if (data != .null and output.render) run.writeln((try run.truncate(flags, try formatter.format(a, data, format)))[0]);
+                if (body) |data| if (data != .null and output.render) {
+                    const rendered = if (output.renderer) |r| try r(a, data) else null;
+                    run.writeln((try run.truncate(flags, rendered orelse try formatter.format(a, data, format)))[0]);
+                };
             } else if (body) |e| {
                 run.writeln(try errors.humanError(a, .{ .code = e.get("code").?.string, .message = e.get("message").?.string, .hint = if (e.get("hint")) |h| h.string else null }));
             }
@@ -2115,7 +2120,12 @@ const Run = struct {
         const result = try exec.run(cmd, group_middleware, path, .{ .argv = .{ .tokens = argv, .defaults = defaults } });
         switch (result) {
             .streamed => {},
-            .ok => |r| try run.writeOutput(output, true, r.data, path, try FormattedCtaBlock.init(a, run.display_name, r.cta)),
+            .ok => |r| {
+                // A filter reshapes the data, so only the default format renders it.
+                var rendered = output.*;
+                if (output.filter == null) rendered.renderer = cmd.render;
+                try run.writeOutput(&rendered, true, r.data, path, try FormattedCtaBlock.init(a, run.display_name, r.cta));
+            },
             .err => |e| if (output.human and !output.flags.format_explicit and e.field_errors != null)
                 try run.validationHelp(cmd, path, e)
             else

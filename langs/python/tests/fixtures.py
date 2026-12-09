@@ -1884,6 +1884,42 @@ def bare() -> incur.Cli:
     return incur.Cli("bare", update=False, sync=False)
 
 
+@incur.schema
+class CardOutput:
+    amount: str
+    symbol: str
+
+
+def painted() -> incur.Cli:
+    # `render` replaces the default format for a person at a terminal, and only there.
+    cli = incur.Cli("painted", update=False, sync=False)
+
+    @cli.command(
+        "card",
+        description="Rendered data",
+        output=CardOutput,
+        render=lambda data: f"{data['amount']} {data['symbol']}",
+    )
+    def card(c: Context) -> incur.Outcome:
+        return incur.ok({"amount": "2.5", "symbol": "USDC"}, cta=CtaBlock(["plain"]))
+
+    @cli.command("plain", description="Render falls back", render=lambda data: None)
+    def plain(c: Context) -> Data:
+        return {"pong": True}
+
+    return cli
+
+
+def paintedleaf() -> incur.Cli:
+    cli = incur.Cli("paintedleaf", sync=False, update=False)
+
+    @cli.root(render=lambda data: "pong")
+    def root(c: Context) -> Data:
+        return {"pong": True}
+
+    return cli
+
+
 def dupe() -> incur.Cli:
     cli = incur.Cli("dupe", description="Duplicate tool names", update=False, sync=False)
 
@@ -2503,6 +2539,8 @@ def cli(name: str) -> incur.Cli:
         "viewmissing": viewmissing,
         "viewscheme": viewscheme,
         "oaroot": oaroot,
+        "painted": painted,
+        "paintedleaf": paintedleaf,
         "params": params,
         "plain": plain,
         "proxy": proxy,

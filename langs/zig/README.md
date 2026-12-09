@@ -263,6 +263,20 @@ return (try c.ok(.{ .items = items })).withCta(.{ .commands = &.{
 } });
 ```
 
+### Human output
+
+Set `render` to show the data to a person in a terminal. incur calls it only in human mode, when stdout is a TTY and no `--format`, `--json`, or `--filter-output` applies. Agents, MCP clients, and explicit formats still receive the data itself:
+
+```zig
+fn renderBalance(a: std.mem.Allocator, data: incur.Value) std.mem.Allocator.Error!?[]const u8 {
+    return try std.fmt.allocPrint(a, "{s} {s}", .{ data.get("amount").?.string, data.get("symbol").?.string });
+}
+
+try cli.command("balance", .{ .output = incur.schema(Balance), .render = renderBalance, .run = incur.handler(balance) });
+```
+
+Return null to fall back to the default format. Streaming commands do not call `render`.
+
 ### Streaming
 
 Return `c.stream(iterator)` from a handler. The iterator's `next(self, io, allocator) !?incur.Chunk` may do I/O and wait; human and TOON output prints each chunk as it arrives, JSONL writes one record per chunk, and MCP and HTTP clients receive the stream too.

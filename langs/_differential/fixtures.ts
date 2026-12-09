@@ -1426,6 +1426,27 @@ const hdrnewline = badHeaders('hdrnewline', { a: 'A\n' })
 
 const bare = Cli.create('bare', { update: false, sync: false })
 
+// `render` replaces the default format for a person at a terminal, and only there.
+const painted = Cli.create('painted', { update: false, sync: false })
+  .command('card', {
+    description: 'Rendered data',
+    output: z.object({ amount: z.string(), symbol: z.string() }),
+    render: (data) => `${data.amount} ${data.symbol}`,
+    run: (c) => c.ok({ amount: '2.5', symbol: 'USDC' }, { cta: { commands: ['plain'] } }),
+  })
+  .command('plain', {
+    description: 'Render falls back',
+    render: () => undefined,
+    run: () => ({ pong: true }),
+  })
+
+const paintedleaf = Cli.create('paintedleaf', {
+  render: () => 'pong',
+  run: () => ({ pong: true }),
+  sync: false,
+  update: false,
+})
+
 const dupe = Cli.create('dupe', { description: 'Duplicate tool names', update: false, sync: false })
   .command('a_b', { description: 'Underscored', run: () => 1 })
   .command(Cli.create('a', { description: 'Group' }).command('b', { run: () => 2 }))
@@ -1950,6 +1971,8 @@ export const clis = {
   kitver,
   oa,
   oaroot,
+  painted,
+  paintedleaf,
   params,
   plain,
   proxy,

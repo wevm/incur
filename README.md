@@ -885,6 +885,27 @@ internal.command('status', {
 })
 ```
 
+### Human output
+
+Return a string from `render` to show the data to a person in a terminal. incur calls it only in human mode, when stdout is a TTY and no `--format`, `--json`, or `--filter-output` applies. Agents, MCP clients, and explicit formats still receive the data itself, and CTAs and errors render as usual:
+
+```ts
+cli.command('balance', {
+  output: z.object({ amount: z.string(), symbol: z.string() }),
+  render: (data) => `${data.amount} ${data.symbol}`,
+  run: () => ({ amount: '2.5', symbol: 'USDC' }),
+})
+```
+
+```sh
+$ my-cli balance        # in a terminal
+2.5 USDC
+$ my-cli balance --json # agents and pipes
+{ "amount": "2.5", "symbol": "USDC" }
+```
+
+Return `undefined` to fall back to the default format. Streaming commands do not call `render`.
+
 ### CLI name
 
 The `run` context (and middleware context) includes `name` — the CLI name passed to `Cli.create()`. Useful for composing help text, error messages, and user-facing strings:
