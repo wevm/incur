@@ -806,6 +806,18 @@ sub.command('sync', { run: () => ({ synced: true }) }) // inherits agent-only
 sub.command('status', { outputPolicy: 'all', run: () => ({}) }) // overrides
 ```
 
+### Human output
+
+`render` returns the text a person sees in a terminal, in place of the default format. Agents, MCP clients, `--format`, `--json`, and `--filter-output` receive the data itself. Return `undefined` to fall back:
+
+```ts
+cli.command('balance', {
+  output: z.object({ amount: z.string(), symbol: z.string() }),
+  render: (data) => `${data.amount} ${data.symbol}`,
+  run: () => ({ amount: '2.5', symbol: 'USDC' }),
+})
+```
+
 ## Middleware
 
 Register composable before/after hooks with `cli.use()`. Middleware executes in registration order, onion-style. Each calls `await next()` to proceed.

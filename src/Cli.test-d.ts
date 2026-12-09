@@ -654,3 +654,23 @@ test('c.elicit content infers from the schema', () => {
     },
   })
 })
+
+test('render() infers its data from the output schema', () => {
+  const cli = Cli.create('test')
+  cli.command('balance', {
+    output: z.object({ amount: z.string(), symbol: z.string() }),
+    render(data) {
+      expectTypeOf(data).toEqualTypeOf<{ amount: string; symbol: string }>()
+      return `${data.amount} ${data.symbol}`
+    },
+    run: () => ({ amount: '1', symbol: 'USDC' }),
+  })
+  Cli.create('leaf', {
+    output: z.object({ pong: z.boolean() }),
+    render(data) {
+      expectTypeOf(data).toEqualTypeOf<{ pong: boolean }>()
+      return undefined
+    },
+    run: () => ({ pong: true }),
+  })
+})

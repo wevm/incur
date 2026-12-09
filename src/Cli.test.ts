@@ -4607,6 +4607,88 @@ describe('update notices', () => {
   })
 })
 
+describe('render', () => {
+  beforeEach(() => {
+    ;(process.stdout as any).isTTY = true
+  })
+  afterEach(() => {
+    ;(process.stdout as any).isTTY = false
+  })
+
+  function balances() {
+    const cli = Cli.create('test')
+    cli.command('balance', {
+      output: z.object({ amount: z.string(), symbol: z.string() }),
+      render: (data) => `${data.amount} ${data.symbol}`,
+      run: (c) => c.ok({ amount: '2.5', symbol: 'USDC' }, { cta: { commands: ['send'] } }),
+    })
+    return cli
+  }
+
+  test('renders the data for a person at a terminal, with the CTAs after it', async () => {
+    const { output } = await serve(balances(), ['balance'])
+    expect(output).toMatchInlineSnapshot(`
+      "2.5 USDC
+
+      Suggested command:
+        test send
+      "
+    `)
+  })
+
+  test('agents and explicit formats receive the data itself', async () => {
+    ;(process.stdout as any).isTTY = false
+    const agent = await serve(balances(), ['balance'])
+    ;(process.stdout as any).isTTY = true
+    const json = await serve(balances(), ['balance', '--json'])
+    const toon = await serve(balances(), ['balance', '--format', 'toon'])
+
+    expect(agent.output).toMatchInlineSnapshot(`
+      "amount: "2.5"
+      symbol: USDC
+      cta:
+        description: "Suggested command:"
+        commands[1]{command}:
+          test send
+      "
+    `)
+    expect(json.output).toContain('"amount": "2.5"')
+    expect(toon.output).toContain('symbol: USDC')
+  })
+
+  test('falls back to the default format when render returns undefined', async () => {
+    const cli = Cli.create('test')
+    cli.command('ping', { render: () => undefined, run: () => ({ pong: true }) })
+
+    const { output } = await serve(cli, ['ping'])
+    expect(output).toMatchInlineSnapshot(`
+      "pong: true
+      "
+    `)
+  })
+
+  test('a filter reshapes the data, so the default format renders it', async () => {
+    const { output } = await serve(balances(), ['balance', '--filter-output', 'symbol'])
+    expect(output).toMatchInlineSnapshot(`
+      "USDC
+
+      Suggested command:
+        test send
+      "
+    `)
+  })
+
+  test('renders the root command of a leaf CLI', async () => {
+    const cli = Cli.create('test', { render: () => 'pong', run: () => ({ pong: true }) })
+
+    const { output } = await serve(cli, [])
+    expect(output).toMatchInlineSnapshot(`
+      "pong
+      "
+    `)
+  })
+})
+
 describe('outputPolicy', () => {
   beforeEach(() => {
     ;(process.stdout as any).isTTY = true

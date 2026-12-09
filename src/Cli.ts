@@ -688,6 +688,13 @@ export declare namespace create {
      * @default 'all'
      */
     outputPolicy?: OutputPolicy | undefined
+    /**
+     * Renders the data for a person at a terminal, in place of the default format. incur calls it
+     * only in human mode, when stdout is a TTY and no `--format`, `--json`, or `--filter-output`
+     * applies. Agents, MCP clients, and explicit formats receive the data itself. Return
+     * `undefined` to fall back to the default format. Streaming commands do not call it.
+     */
+    render?: ((data: InferReturn<output>) => string | undefined) | undefined
     /** Alternative usage patterns shown in help output. */
     usage?: Usage<args, options>[] | undefined
     /** Zod schema for middleware variables. Keys define variable names, schemas define types and defaults. */
@@ -1817,6 +1824,11 @@ async function serveImpl(
   const effectiveOutputPolicy =
     ('outputPolicy' in resolved && resolved.outputPolicy) || options.outputPolicy
   const renderOutput = !(human && !formatExplicit && effectiveOutputPolicy === 'agent-only')
+  // A filter reshapes the data, so only the default format renders it.
+  const render =
+    'command' in effective && !filterPaths
+      ? (effective.command as CommandDefinition<any, any, any>).render
+      : undefined
 
   function truncate(s: string): {
     text: string
@@ -1865,7 +1877,7 @@ async function serveImpl(
     const cta = output.meta.cta
     if (human && !fullOutput) {
       if (output.ok && output.data != null && renderOutput) {
-        const t = truncate(Formatter.format(output.data, format))
+        const t = truncate(render?.(output.data) ?? Formatter.format(output.data, format))
         writeln(t.text)
       } else if (!output.ok) writeln(formatHumanError(output.error))
       if (cta) writeln(formatHumanCta(cta))
@@ -4343,6 +4355,13 @@ type CommandDefinition<
    * @default 'all'
    */
   outputPolicy?: OutputPolicy | undefined
+  /**
+   * Renders the data for a person at a terminal, in place of the default format. incur calls it
+   * only in human mode, when stdout is a TTY and no `--format`, `--json`, or `--filter-output`
+   * applies. Agents, MCP clients, and explicit formats receive the data itself. Return
+   * `undefined` to fall back to the default format. Streaming commands do not call it.
+   */
+  render?: ((data: InferReturn<output>) => string | undefined) | undefined
   /** Middleware that runs only for this command, after root and group middleware. */
   middleware?: MiddlewareHandler<vars, cliEnv, globals>[] | undefined
   /** Alternative usage patterns shown in help output. */

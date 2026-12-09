@@ -2803,5 +2803,16 @@
 {"cli": "view", "argv": ["mcp", "doctor"], "sandbox": {}},
 {"cli": "viewmissing", "argv": ["mcp", "doctor"], "sandbox": {}},
 {"cli": "viewscheme", "argv": ["mcp", "doctor"], "sandbox": {}},
-{"cli": "kbbad", "argv": ["mcp", "doctor"], "sandbox": {}}
+{"cli": "kbbad", "argv": ["mcp", "doctor"], "sandbox": {}},
+{"cli": "painted", "argv": ["card"]},
+{"cli": "painted", "argv": ["card"], "tty": true},
+{"cli": "painted", "argv": ["card", "--json"], "tty": true},
+{"cli": "painted", "argv": ["card", "--format", "yaml"], "tty": true},
+{"cli": "painted", "argv": ["card", "--full-output"], "tty": true},
+{"cli": "painted", "argv": ["card", "--filter-output", "symbol"], "tty": true},
+{"cli": "painted", "argv": ["card", "--token-count"], "tty": true},
+{"cli": "painted", "argv": ["card", "--token-limit", "1"], "tty": true},
+{"cli": "painted", "argv": ["plain"], "tty": true},
+{"cli": "paintedleaf", "argv": [], "tty": true},
+{"cli": "paintedleaf", "argv": []}
 ]
