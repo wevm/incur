@@ -2501,7 +2501,8 @@ class _Run:
             if cta is not None:
                 self.writeln(cta.human())
         else:
-            self.write_output(output, True, buffered, path, cta)
+            # The buffered data is the array of chunks, not the output, so render skips it.
+            self.write_output(replace(output, renderer=None), True, buffered, path, cta)
 
 
 def _exists(path: str) -> bool:

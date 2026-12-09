@@ -1564,6 +1564,7 @@ struct Run<'a, 'b> {
 }
 
 /// Output settings resolved for a command.
+#[derive(Clone)]
 struct Output<'f> {
     /// The built-in flags.
     flags: &'f Flags,
@@ -3824,8 +3825,13 @@ impl Run<'_, '_> {
                 self.writeln(&cta.human());
             }
         } else {
+            // The buffered data is the array of chunks, not the command's output, so render skips it.
+            let output = Output {
+                renderer: None,
+                ..output.clone()
+            };
             self.write_output(
-                output,
+                &output,
                 true,
                 Some(Value::Array(buffered)),
                 path,

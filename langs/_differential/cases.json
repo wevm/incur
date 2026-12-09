@@ -2814,5 +2814,6 @@
 {"cli": "painted", "argv": ["card", "--token-limit", "1"], "tty": true},
 {"cli": "painted", "argv": ["plain"], "tty": true},
 {"cli": "paintedleaf", "argv": [], "tty": true},
-{"cli": "paintedleaf", "argv": []}
+{"cli": "paintedleaf", "argv": []},
+{"cli": "painted", "argv": ["stream"], "tty": true}
 ]

@@ -1024,6 +1024,17 @@ fn painted() -> Cli {
                 .render(|_| None)
                 .run(|_: Context| data(json!({ "pong": true }))),
         )
+        // A buffered stream's data is the array of chunks, so render never sees it.
+        .command(
+            "stream",
+            Command::new()
+                .description("Buffered stream")
+                .format(Format::Json)
+                .render(|_| Some("rendered".into()))
+                .run(|_: Context| {
+                    incur::stream(stream::iter([Ok(json!({ "n": 1 })), Ok(json!({ "n": 2 }))]))
+                }),
+        )
 }
 
 fn paintedleaf() -> Cli {

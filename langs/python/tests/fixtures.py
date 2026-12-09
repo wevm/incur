@@ -1907,6 +1907,14 @@ def painted() -> incur.Cli:
     def plain(c: Context) -> Data:
         return {"pong": True}
 
+    # A buffered stream's data is the array of chunks, so render never sees it.
+    @cli.command(
+        "stream", description="Buffered stream", format="json", render=lambda data: "rendered"
+    )
+    async def stream(c: Context) -> AsyncStream:
+        yield {"n": 1}
+        yield {"n": 2}
+
     return cli
 
 

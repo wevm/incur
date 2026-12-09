@@ -1580,11 +1580,25 @@ fn renderPong(_: Allocator, _: Value) Allocator.Error!?[]const u8 {
     return "pong";
 }
 
+fn renderAnything(_: Allocator, _: Value) Allocator.Error!?[]const u8 {
+    return "rendered";
+}
+
+// A buffered stream's data is the array of chunks, so render never sees it.
+fn paintedStream(c: *Context(.{})) !Outcome {
+    const chunks = try c.allocator.dupe(incur.Chunk, &.{
+        .{ .data = try incur.encode(c.allocator, .{ .n = 1 }) },
+        .{ .data = try incur.encode(c.allocator, .{ .n = 2 }) },
+    });
+    return c.streamSlice(chunks);
+}
+
 fn painted(gpa: Allocator) !*incur.Cli {
     const cli = try incur.Cli.create(gpa, "painted", .{ .update = null, .sync = null });
     errdefer cli.destroy();
     try cli.command("card", .{ .description = "Rendered data", .output = incur.schema(Card), .render = renderCard, .run = incur.handler(card) });
     try cli.command("plain", .{ .description = "Render falls back", .render = renderNothing, .run = incur.handler(pong) });
+    try cli.command("stream", .{ .description = "Buffered stream", .format = .json, .render = renderAnything, .run = incur.handler(paintedStream) });
     return cli;
 }
 
