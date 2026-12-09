@@ -1,5 +1,11 @@
 # incur
 
+## 0.12.1
+
+### Patch Changes
+
+- 4afb0c1: Fixed `render` running on a buffered stream, whose data is the array of chunks, not the command's output.
+
 ## 0.12.0
 
 ### Minor Changes

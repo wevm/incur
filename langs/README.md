@@ -77,7 +77,7 @@ $ greet world
 Requires Zig 0.17.1.
 
 ```sh
-zig fetch --save https://github.com/wevm/incur/releases/download/incur@0.12.0/incur-zig-0.12.0.tar.gz
+zig fetch --save https://github.com/wevm/incur/releases/download/incur@0.12.1/incur-zig-0.12.1.tar.gz
 ```
 
 ```zig
