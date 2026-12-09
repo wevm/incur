@@ -231,6 +231,33 @@ $ my-cli list
 # →     my-cli get 1,View item
 ```
 
+### Human output
+
+Set `render=` to show the data to a person in a terminal. incur calls it only when stdout is a TTY and no `--format`, `--json`, or `--filter-output` applies. Agents, MCP clients, and explicit formats still receive the data, and CTAs and errors render as usual. Return `None` to fall back to the default format.
+
+```python
+import incur
+
+cli = incur.Cli("my-cli")
+
+
+@cli.command("balance", render=lambda data: f"{data['amount']} {data['symbol']}")
+def balance(c: incur.Context) -> dict[str, str]:
+    return {"amount": "2.5", "symbol": "USDC"}
+```
+
+```sh
+# In a terminal, prints 2.5 USDC
+$ my-cli balance
+
+# Agents, pipes, and explicit formats receive the data
+$ my-cli balance --json
+# → {
+# →   "amount": "2.5",
+# →   "symbol": "USDC"
+# → }
+```
+
 ### Streaming
 
 Generators and async generators stream chunks: one line each in TOON, one record each with `--format jsonl`.

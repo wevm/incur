@@ -460,6 +460,10 @@ pub const Tool = struct {
     }
 };
 
+/// Renders a command's data as the text a person sees, or returns null to fall back to the
+/// default format. The data is JSON, as the handler returned it.
+pub const Render = *const fn (a: Allocator, data: Value) Allocator.Error!?[]const u8;
+
 /// A command definition.
 pub const Command = struct {
     /// Alternative names.
@@ -482,6 +486,11 @@ pub const Command = struct {
     output: ?*const Type = null,
     /// Output policy.
     output_policy: ?OutputPolicy = null,
+    /// Renders the data for a person at a terminal, in place of the default format. incur calls
+    /// it only in human mode, when stdout is a TTY and no `--format`, `--json`, or
+    /// `--filter-output` applies. Agents, MCP clients, and explicit formats receive the data
+    /// itself. Return null to fall back to the default format. Streaming commands do not call it.
+    render: ?Render = null,
     /// The handler, from `incur.handler(fn)`. A command without one returns no data.
     run: ?Handler = null,
     /// Alternative usage lines.

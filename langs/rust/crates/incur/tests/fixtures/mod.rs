@@ -988,6 +988,52 @@ fn shadowall() -> Cli {
         )
 }
 
+#[derive(Schema)]
+#[expect(dead_code, reason = "Only the schema is used.")]
+struct CardOutput {
+    amount: String,
+    symbol: String,
+}
+
+/// `render` replaces the default format for a person at a terminal, and only there.
+fn painted() -> Cli {
+    Cli::new("painted")
+        .update(false)
+        .sync(false)
+        .command(
+            "card",
+            Command::new()
+                .description("Rendered data")
+                .output::<CardOutput>()
+                .render(|data| {
+                    Some(format!(
+                        "{} {}",
+                        data["amount"].as_str()?,
+                        data["symbol"].as_str()?
+                    ))
+                })
+                .run(|_: Context| {
+                    incur::ok(json!({ "amount": "2.5", "symbol": "USDC" }))
+                        .cta(CtaBlock::new(["plain"]))
+                }),
+        )
+        .command(
+            "plain",
+            Command::new()
+                .description("Render falls back")
+                .render(|_| None)
+                .run(|_: Context| data(json!({ "pong": true }))),
+        )
+}
+
+fn paintedleaf() -> Cli {
+    Cli::new("paintedleaf").update(false).sync(false).root(
+        Command::new()
+            .render(|_| Some("pong".into()))
+            .run(|_: Context| data(json!({ "pong": true }))),
+    )
+}
+
 /// Returns the fixture CLI with the given key from `cases.json`.
 pub(crate) fn cli(name: &str) -> Cli {
     match name {
@@ -995,6 +1041,8 @@ pub(crate) fn cli(name: &str) -> Cli {
         "cfg" => cfg(),
         "globals" => globals(),
         "greet" => greet(),
+        "painted" => painted(),
+        "paintedleaf" => paintedleaf(),
         "plain" => plain(),
         "rooted" => rooted(),
         "shadow" => shadow(),

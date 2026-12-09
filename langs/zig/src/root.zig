@@ -85,6 +85,8 @@ pub const Icon = command.Icon;
 pub const Header = command.Header;
 /// Where a command's output may appear.
 pub const OutputPolicy = command.OutputPolicy;
+/// Renders a command's data as the text a person sees in a terminal.
+pub const Render = command.Render;
 /// The error returned after recording an incur `Error` with `fail`.
 pub const Failed = command.Failed;
 /// Errors that end serving: allocation failure and cancelation.

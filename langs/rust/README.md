@@ -273,6 +273,32 @@ $ my-cli list
 #   my-cli list closed  # View closed
 ```
 
+### Human output
+
+`Command::render` returns the text a person sees in a terminal, in place of the default format. Agents, MCP clients, `--format`, `--json`, and `--filter-output` still receive the data, and CTAs and errors render as usual. Return `None` to fall back to the default format.
+
+```rust
+use incur::{Cli, Command, Context};
+use serde_json::json;
+
+let cli = Cli::new("my-cli").command(
+    "balance",
+    Command::new()
+        .render(|data| Some(format!("{} {}", data["amount"].as_str()?, data["symbol"].as_str()?)))
+        .run(|_: Context| json!({ "amount": "2.5", "symbol": "USDC" })),
+);
+```
+
+```sh
+$ my-cli balance         # in a terminal
+# → 2.5 USDC
+$ my-cli balance --json  # agents and pipes
+# → {
+# →   "amount": "2.5",
+# →   "symbol": "USDC"
+# → }
+```
+
 ### Streaming
 
 Handlers return data, an `incur::Result`, an `async` block of either, or `incur::stream` of any `futures::Stream`. Chunks print as they arrive, as JSONL with `--format jsonl`, and as NDJSON over HTTP.

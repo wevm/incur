@@ -5,7 +5,16 @@ TypeScript package byte for byte.
 """
 
 from ._cli import BannerMode, Cli, CliOptions, Config, Writer
-from ._command import Context, Middleware, MiddlewareContext, Next, Outcome, OutputPolicy, ok
+from ._command import (
+    Context,
+    Middleware,
+    MiddlewareContext,
+    Next,
+    Outcome,
+    OutputPolicy,
+    Render,
+    ok,
+)
 from ._derive import Command, Group, Handler
 from ._elicit import Elicit, Elicited
 from ._errors import Cta, CtaBlock, Error, FieldError
@@ -54,6 +63,7 @@ __all__ = [
     "Outcome",
     "OutputPolicy",
     "RenameRule",
+    "Render",
     "Request",
     "RequestSource",
     "Response",

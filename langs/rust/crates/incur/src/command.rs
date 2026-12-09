@@ -451,6 +451,10 @@ where
     Arc::new(move |context, next| Box::pin(f(context, next)))
 }
 
+/// Type-erased human renderer: returns the text a terminal shows for data, or `None` for the
+/// default format.
+pub(crate) type Render = Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>;
+
 /// A command definition.
 #[derive(Clone, Default)]
 pub struct Command {
@@ -482,6 +486,8 @@ pub struct Command {
     pub(crate) output: Option<Type>,
     /// Output policy.
     pub(crate) output_policy: Option<OutputPolicy>,
+    /// Human renderer, in place of the default format.
+    pub(crate) render: Option<Render>,
     /// Alternative usage lines.
     pub(crate) usage: Vec<Usage>,
 }
@@ -637,6 +643,31 @@ impl Command {
     #[must_use]
     pub fn output_policy(mut self, policy: OutputPolicy) -> Self {
         self.output_policy = Some(policy);
+        self
+    }
+
+    /// Renders the data for a person at a terminal, in place of the default format.
+    ///
+    /// incur calls it only in human mode: stdout is a TTY, and no `--format`, `--json`,
+    /// `--full-output`, or `--filter-output` applies. Agents, MCP clients, and explicit formats
+    /// receive the data itself, `--token-limit` truncates the rendered text, and CTAs and errors
+    /// print as usual. Return `None` to fall back to the default format. Streaming commands do
+    /// not call it.
+    ///
+    /// ```
+    /// use incur::{Command, Context};
+    /// use serde_json::json;
+    ///
+    /// let balance = Command::new()
+    ///     .render(|data| Some(format!("{} {}", data["amount"].as_str()?, data["symbol"].as_str()?)))
+    ///     .run(|_: Context| json!({ "amount": "2.5", "symbol": "USDC" }));
+    /// ```
+    #[must_use]
+    pub fn render<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Value) -> Option<String> + Send + Sync + 'static,
+    {
+        self.render = Some(Arc::new(f));
         self
     }
 

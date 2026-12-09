@@ -1561,6 +1561,37 @@ fn bare(gpa: Allocator) !*incur.Cli {
     return incur.Cli.create(gpa, "bare", .{ .update = null, .sync = null });
 }
 
+// `render` replaces the default format for a person at a terminal, and only there.
+const Card = struct { amount: []const u8, symbol: []const u8 };
+
+fn card(c: *Context(.{})) !Outcome {
+    return (try c.ok(Card{ .amount = "2.5", .symbol = "USDC" })).withCta(.{ .commands = &.{.{ .command = "plain" }} });
+}
+
+fn renderCard(a: Allocator, value: Value) Allocator.Error!?[]const u8 {
+    return try std.fmt.allocPrint(a, "{s} {s}", .{ value.get("amount").?.string, value.get("symbol").?.string });
+}
+
+fn renderNothing(_: Allocator, _: Value) Allocator.Error!?[]const u8 {
+    return null;
+}
+
+fn renderPong(_: Allocator, _: Value) Allocator.Error!?[]const u8 {
+    return "pong";
+}
+
+fn painted(gpa: Allocator) !*incur.Cli {
+    const cli = try incur.Cli.create(gpa, "painted", .{ .update = null, .sync = null });
+    errdefer cli.destroy();
+    try cli.command("card", .{ .description = "Rendered data", .output = incur.schema(Card), .render = renderCard, .run = incur.handler(card) });
+    try cli.command("plain", .{ .description = "Render falls back", .render = renderNothing, .run = incur.handler(pong) });
+    return cli;
+}
+
+fn paintedleaf(gpa: Allocator) !*incur.Cli {
+    return incur.Cli.create(gpa, "paintedleaf", .{ .root = .{ .render = renderPong, .run = incur.handler(pong) }, .sync = null, .update = null });
+}
+
 fn one(c: *Context(.{})) !Outcome {
     return c.ok(1);
 }
@@ -2036,18 +2067,19 @@ fn updbad(gpa: Allocator) !*incur.Cli {
 /// Returns the fixture CLI with the given key from `cases.json`.
 pub fn create(gpa: Allocator, name: []const u8) !*incur.Cli {
     const fixtures = .{
-        .{ "app", app },               .{ "bare", bare },         .{ "catalog", catalog },         .{ "cfg", cfg },
-        .{ "dupe", dupe },             .{ "gateway", gateway },   .{ "globals", globals },         .{ "greet", greetCli },
-        .{ "plain", plain },           .{ "proxy", proxy },       .{ "raw", raw },                 .{ "rooted", rooted },
-        .{ "tools", tools },           .{ "web", web },           .{ "oa", oa },                   .{ "oaroot", oaroot },
-        .{ "remote", remote },         .{ "kit", kit },           .{ "kitpkg", kitpkg },           .{ "kitcmd", kitcmd },
-        .{ "kitbad", kitbad },         .{ "kitver", kitver },     .{ "spaced", spaced },           .{ "upd", upd },
-        .{ "updbeta", updbeta },       .{ "updcheck", updcheck }, .{ "updnone", updnone },         .{ "updpkg", updpkg },
-        .{ "updbad", updbad },         .{ "shadow", shadow },     .{ "kitcwd", kitcwd },           .{ "kitrun", kitrun },
-        .{ "shadowall", shadowall },   .{ "params", paramsCli },  .{ "hdrarray", hdrarray },       .{ "hdrdupe", hdrdupe },
-        .{ "hdrempty", hdrempty },     .{ "hdrkey", hdrkey },     .{ "hdrnumber", hdrnumber },     .{ "hdrtoken", hdrtoken },
-        .{ "hdrnewline", hdrnewline }, .{ "kb", kb },             .{ "kbbad", kbbad },             .{ "ask", ask },
-        .{ "view", view },             .{ "viewhost", viewhost }, .{ "viewmissing", viewmissing }, .{ "viewscheme", viewscheme },
+        .{ "app", app },               .{ "bare", bare },               .{ "catalog", catalog },         .{ "cfg", cfg },
+        .{ "dupe", dupe },             .{ "gateway", gateway },         .{ "globals", globals },         .{ "greet", greetCli },
+        .{ "plain", plain },           .{ "proxy", proxy },             .{ "raw", raw },                 .{ "rooted", rooted },
+        .{ "tools", tools },           .{ "web", web },                 .{ "oa", oa },                   .{ "oaroot", oaroot },
+        .{ "remote", remote },         .{ "kit", kit },                 .{ "kitpkg", kitpkg },           .{ "kitcmd", kitcmd },
+        .{ "kitbad", kitbad },         .{ "kitver", kitver },           .{ "spaced", spaced },           .{ "upd", upd },
+        .{ "updbeta", updbeta },       .{ "updcheck", updcheck },       .{ "updnone", updnone },         .{ "updpkg", updpkg },
+        .{ "updbad", updbad },         .{ "shadow", shadow },           .{ "kitcwd", kitcwd },           .{ "kitrun", kitrun },
+        .{ "shadowall", shadowall },   .{ "params", paramsCli },        .{ "hdrarray", hdrarray },       .{ "hdrdupe", hdrdupe },
+        .{ "hdrempty", hdrempty },     .{ "hdrkey", hdrkey },           .{ "hdrnumber", hdrnumber },     .{ "hdrtoken", hdrtoken },
+        .{ "hdrnewline", hdrnewline }, .{ "kb", kb },                   .{ "kbbad", kbbad },             .{ "ask", ask },
+        .{ "view", view },             .{ "viewhost", viewhost },       .{ "viewmissing", viewmissing }, .{ "viewscheme", viewscheme },
+        .{ "painted", painted },       .{ "paintedleaf", paintedleaf },
     };
     inline for (fixtures) |entry| if (std.mem.eql(u8, name, entry[0])) return entry[1](gpa);
     return error.UnknownFixture;
