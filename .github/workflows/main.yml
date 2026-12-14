@@ -34,7 +34,7 @@ jobs:
 
       - name: PR or publish
         id: changesets
-        uses: wevm/actions/vendor/changesets/action/v1@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac
+        uses: wevm/actions/vendor/changesets/action/v1@6b4fb98f9c9354b9cad7356d3b096dd3065093a2
         with:
           title: 'chore: version packages'
           commit: 'chore: version packages'
