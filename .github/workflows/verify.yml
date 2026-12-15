@@ -187,8 +187,11 @@ jobs:
       - name: Test TypeScript
         run: pnpm vitest run --project core src/internal/pm.test.ts
 
+      # Git Bash on the Windows runner has no `unzip`, which the uv install script needs.
       - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/0.12.9/install.sh | sh
+        uses: wevm/actions/vendor/astral-sh/setup-uv/rev-d0cc045d04cc@6b4fb98f9c9354b9cad7356d3b096dd3065093a2
+        with:
+          version: 0.12.9
 
       - name: Test Python
         working-directory: langs/python
@@ -208,7 +211,7 @@ jobs:
         run: |
           curl -fsSLo "$RUNNER_TEMP/zig.zip" https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip
           echo "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e  $RUNNER_TEMP/zig.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/zig.zip" -d "$RUNNER_TEMP"
+          7z x -y -bso0 "$RUNNER_TEMP/zig.zip" -o"$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-windows-0.17.1" >> "$GITHUB_PATH"
 
       - name: Test Zig
