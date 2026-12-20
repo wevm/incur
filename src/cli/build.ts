@@ -9,6 +9,10 @@ export default Cli.command({
     entry: z.string().describe('CLI entrypoint file or project directory'),
   }),
   options: z.object({
+    aot: z
+      .boolean()
+      .optional()
+      .describe("Compile ahead of time (default: this computer's target only; --no-aot for none)"),
     installer: z.boolean().optional().describe('Generate initial-install scripts'),
     name: z.string().optional().describe('CLI name override'),
     output: z.string().optional().describe('Output directory'),
@@ -19,6 +23,7 @@ export default Cli.command({
   }),
   run(c) {
     return BinaryBuild.build({
+      aot: c.options.aot,
       entry: c.args.entry,
       installer: c.options.installer,
       name: c.options.name,

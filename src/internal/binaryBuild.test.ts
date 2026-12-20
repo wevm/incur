@@ -6,7 +6,7 @@ import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzip } from 'node:zlib'
 
-import { build, type Target, targets } from './binaryBuild.js'
+import { build, hostTarget, type Target, targets } from './binaryBuild.js'
 import { marker as installerMarker } from './binaryInstaller.js'
 
 const decompress = promisify(gunzip)
@@ -39,7 +39,7 @@ describe('build', () => {
       await writeFile(output, `${context.target}\n${args.join('\n')}\n`)
     }
 
-    const result = await build({ entry, execute })
+    const result = await build({ entry, execute, host: 'linux-x64-glibc-baseline' })
 
     expect(result).toMatchObject({
       entry,
@@ -67,43 +67,55 @@ describe('build', () => {
       'frog-windows-arm64.exe.gz',
       'frog-windows-x64-baseline.exe.gz',
     ])
-    expect(calls.slice(1).map(({ args, target }) => ({ target, targetFlag: args[3] })))
-      .toMatchInlineSnapshot(`
+    expect(
+      calls.slice(1).map(({ args, target }) => ({ aotFlag: args[3], target, targetFlag: args[4] })),
+    ).toMatchInlineSnapshot(`
         [
           {
+            "aotFlag": "--no-aot",
             "target": "darwin-arm64",
             "targetFlag": "--target=bun-darwin-arm64",
           },
           {
+            "aotFlag": "--no-aot",
             "target": "darwin-x64",
             "targetFlag": "--target=bun-darwin-x64-baseline",
           },
           {
+            "aotFlag": "--no-aot",
             "target": "linux-arm64-glibc",
             "targetFlag": "--target=bun-linux-arm64",
           },
           {
+            "aotFlag": "--aot",
             "target": "linux-x64-glibc-baseline",
             "targetFlag": "--target=bun-linux-x64-baseline",
           },
           {
+            "aotFlag": "--no-aot",
             "target": "linux-arm64-musl",
             "targetFlag": "--target=bun-linux-arm64-musl",
           },
           {
+            "aotFlag": "--no-aot",
             "target": "linux-x64-musl-baseline",
             "targetFlag": "--target=bun-linux-x64-musl-baseline",
           },
           {
+            "aotFlag": "--no-aot",
             "target": "windows-arm64",
             "targetFlag": "--target=bun-windows-arm64",
           },
           {
+            "aotFlag": "--no-aot",
             "target": "windows-x64-baseline",
             "targetFlag": "--target=bun-windows-x64-baseline",
           },
         ]
       `)
+    expect(
+      result.artifacts.filter((artifact) => artifact.aot).map((artifact) => artifact.target),
+    ).toEqual(['linux-x64-glibc-baseline'])
 
     for (const artifact of result.artifacts) {
       const compressed = await readFile(artifact.asset)
@@ -489,6 +501,56 @@ describe('build', () => {
     expect(execute).not.toHaveBeenCalled()
   })
 
+  test('compiles ahead of time on request and rejects targets of other platforms', async () => {
+    const calls: string[][] = []
+    const execute: build.Execute = async (_command, args) => {
+      calls.push(args)
+      if (args[0] === '--version') return
+      const output = args.find((arg) => arg.startsWith('--outfile='))!.slice('--outfile='.length)
+      await writeFile(output, 'binary\n')
+    }
+    const options = {
+      entry,
+      execute,
+      host: 'darwin-arm64',
+      name: 'frog',
+      version: '1.0.0',
+    } as const
+
+    await expect(build({ ...options, aot: true })).rejects.toThrow(
+      'Ahead-of-time compilation only builds for this computer (darwin-arm64). Build darwin-x64, linux-arm64-glibc, linux-x64-glibc-baseline, linux-arm64-musl, linux-x64-musl-baseline, windows-arm64, windows-x64-baseline on their own platform, or pass --no-aot.',
+    )
+    await expect(
+      build({ ...options, aot: true, host: undefined, targets: ['linux-arm64-musl'] }),
+    ).rejects.toThrow(
+      'Ahead-of-time compilation only builds for this computer (unsupported platform). Build linux-arm64-musl on its own platform, or pass --no-aot.',
+    )
+    expect(calls).toEqual([])
+
+    const native = await build({ ...options, aot: true, targets: ['darwin-arm64'] })
+    expect(native.artifacts.map(({ aot, target }) => ({ aot, target }))).toEqual([
+      { aot: true, target: 'darwin-arm64' },
+    ])
+    const jit = await build({
+      ...options,
+      aot: false,
+      targets: ['darwin-arm64', 'linux-arm64-musl'],
+    })
+    expect(jit.artifacts.map(({ aot }) => aot)).toEqual([false, false])
+    const unsupported = await build({ ...options, host: undefined, targets: ['darwin-arm64'] })
+    expect(unsupported.artifacts.map(({ aot }) => aot)).toEqual([false])
+    expect(calls.filter((args) => args[0] === 'build').map((args) => args[3])).toEqual([
+      '--aot',
+      '--no-aot',
+      '--no-aot',
+      '--no-aot',
+    ])
+  })
+
+  test('detects the target of this computer', () => {
+    expect(hostTarget()).toBe(nativeTarget())
+  })
+
   test('reports missing Bun and target-specific compilation failures', async () => {
     const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
     await expect(
@@ -539,6 +601,7 @@ export default cli
         targets: [target!],
         version: '1.2.3',
       })
+      expect(result.artifacts[0]!.aot).toBe(true)
       const executable = result.artifacts[0]!.executable
       const [{ stdout: help }, { stdout: metadata }, { stdout: version }] = await Promise.all([
         exec(executable, ['--help']),

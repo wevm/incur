@@ -15,7 +15,7 @@
     "@hono/zod-openapi": "^1.2.2",
     "@types/node": "latest",
     "@vitest/coverage-v8": "^4.0.18",
-    "bun": "^1.4.4",
+    "bun": "^1.5.0",
     "hono": "^4.12.5",
     "oxfmt": "^0.35.0",
     "oxlint": "^1.50.0",

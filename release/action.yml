@@ -5,7 +5,7 @@ inputs:
   bun_version:
     description: 'Bun compiler version'
     required: false
-    default: '1.4.4'
+    default: '1.5.0'
   entry:
     description: 'TypeScript entrypoint in the caller repository'
     required: false

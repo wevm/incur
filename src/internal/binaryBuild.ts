@@ -47,6 +47,15 @@ export async function build(options: build.Options): Promise<build.Result> {
     ? path.resolve(cwd, options.output)
     : path.join(metadata?.directory ?? path.dirname(resolved.entry), 'dist', 'binaries')
   const selected = normalizeTargets(options.targets)
+  const host = 'host' in options ? options.host : hostTarget()
+  const { aot } = options
+  if (aot === true) {
+    const cross = selected.filter((target) => target !== host)
+    if (cross.length > 0)
+      throw new Error(
+        `Ahead-of-time compilation only builds for this computer (${host ?? 'unsupported platform'}). Build ${cross.join(', ')} on ${cross.length === 1 ? 'its' : 'their'} own platform, or pass --no-aot.`,
+      )
+  }
   if (options.installer && selected.length !== targets.length)
     throw new Error('Installers require the full target matrix. Omit --target with --installer.')
   const repository = options.installer
@@ -110,10 +119,13 @@ export async function build(options: build.Options): Promise<build.Result> {
       const executableName = `${name}-${target}${definition.windows ? '.exe' : ''}`
       const executable = path.join(staging, executableName)
       const asset = `${executable}.gz`
+      // Bun compiles ahead of time only for the platform it runs on.
+      const native = aot ?? target === host
       const args = [
         'build',
         entry,
         '--compile',
+        native ? '--aot' : '--no-aot',
         `--target=${definition.bun}`,
         `--outfile=${executable}`,
         '--define',
@@ -141,6 +153,7 @@ export async function build(options: build.Options): Promise<build.Result> {
       )
 
       artifacts.push({
+        aot: native,
         asset: path.join(output, path.basename(asset)),
         executable: path.join(output, executableName),
         sha256: await digest(asset),
@@ -284,6 +297,8 @@ function maskNonCode(source: string): string {
 export declare namespace build {
   /** A built executable and its compressed release asset. */
   type Artifact = {
+    /** Whether Bun compiled the executable ahead of time. */
+    aot: boolean
     /** Absolute path to the compressed release asset. */
     asset: string
     /** Absolute path to the runnable executable. */
@@ -307,6 +322,12 @@ export declare namespace build {
 
   /** Standalone-binary build options. */
   type Options = {
+    /**
+     * Ahead-of-time compilation. Defaults to the target of this computer, because Bun cannot
+     * cross-compile ahead of time. `true` requires it for every selected target, and `false`
+     * bundles every target with Bun's JIT runtime.
+     */
+    aot?: boolean | undefined
     /** Bun executable name or path. */
     bun?: string | undefined
     /** Working directory used to resolve relative paths. */
@@ -315,6 +336,8 @@ export declare namespace build {
     entry: string
     /** Command executor override used by tests and build integrations. */
     execute?: Execute | undefined
+    /** Target of the build computer, used by tests. Defaults to the detected target. */
+    host?: Target | undefined
     /** Generate release-pinned shell and PowerShell installers. */
     installer?: boolean | undefined
     /** CLI name override. */
@@ -556,6 +579,26 @@ function isBinaryAsset(file: string): boolean {
     const extension = definitions[target].windows ? '.exe' : ''
     return file.endsWith(`-${target}${extension}.gz`)
   })
+}
+
+/** Returns the target of this computer, or `undefined` when Incur does not support it. */
+export function hostTarget(): Target | undefined {
+  const { arch, platform } = process
+  if (arch !== 'arm64' && arch !== 'x64') return undefined
+  if (platform === 'darwin') return `darwin-${arch}`
+  if (platform === 'win32') return arch === 'arm64' ? 'windows-arm64' : 'windows-x64-baseline'
+  if (platform !== 'linux') return undefined
+  const libc = isMusl() ? 'musl' : 'glibc'
+  return arch === 'arm64' ? `linux-arm64-${libc}` : `linux-x64-${libc}-baseline`
+}
+
+/** Returns whether this Linux computer uses the musl dynamic loader. */
+function isMusl(): boolean {
+  try {
+    return fs.readdirSync('/lib').some((file) => file.startsWith('ld-musl-'))
+  } catch {
+    return false
+  }
 }
 
 async function assertFile(file: string, target: Target): Promise<void> {

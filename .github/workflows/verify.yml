@@ -168,6 +168,29 @@ jobs:
       - name: Test with coverage
         run: zig build coverage
 
+  # Bun compiles ahead of time only for the platform it runs on, so each runner builds and runs
+  # its own target. Test Runtime covers Linux x64.
+  binaries:
+    name: Binaries (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+
+      - name: Test standalone binaries
+        run: pnpm vitest run --project core src/internal/binaryBuild.test.ts src/bun-compile.test.ts
+
   # The Linux jobs cannot launch Windows `.cmd` package-manager scripts, so this job runs only the
   # Windows-specific tests of each language against real `.cmd` scripts.
   windows:
