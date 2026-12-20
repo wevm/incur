@@ -29,7 +29,7 @@ describe.each([
     await writeFile(
       src,
       `
-import { Cli, z } from '${join(import.meta.dirname, 'index.ts')}'
+import { Cli, z } from ${JSON.stringify(join(import.meta.dirname, 'index.ts'))}
 import { writeFile } from 'node:fs/promises'
 
 const cli = Cli.create('test-cli', {
