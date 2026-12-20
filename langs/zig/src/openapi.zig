@@ -99,6 +99,7 @@ pub fn generate(group: *cli_.Cli, a: Allocator, process: *const cli_.Process, sp
         }
     };
     if (config.versions == .latest) operations = try latestVersions(arena, operations.items);
+    for (operations.items) |*op| try applyPathItemParameters(arena, resolved, op);
     const info = try namespaceInfo(arena, operations.items);
     for (operations.items) |*op| {
         if (config.compact) op.operation = try compactOperation(arena, op.operation);
@@ -110,6 +111,45 @@ pub fn generate(group: *cli_.Cli, a: Allocator, process: *const cli_.Process, sp
 
 /// The HTTP methods OpenAPI path items may hold.
 const methods = [_][]const u8{ "delete", "get", "head", "options", "patch", "post", "put", "trace" };
+
+/// Copies Path Item parameters onto an operation. An operation parameter with the same `name`
+/// and `in` replaces the Path Item parameter; the same name in a different location stays distinct.
+fn applyPathItemParameters(a: Allocator, document: Value, op: *Entry) Allocator.Error!void {
+    const paths = document.get("paths") orelse return;
+    const item = paths.get(op.path) orelse return;
+    const shared = listedParameters(item);
+    if (shared.len == 0) return;
+    var builder: json.ObjectBuilder = .{};
+    if (op.operation == .object) try builder.entries.appendSlice(a, op.operation.object);
+    try builder.put(a, "parameters", .{ .array = try mergeParameters(a, shared, listedParameters(op.operation)) });
+    op.operation = builder.finish();
+}
+
+fn listedParameters(value: Value) []const Value {
+    if (value.get("parameters")) |params| if (params == .array) return params.array;
+    return &.{};
+}
+
+/// Merges Path Item parameters with operation parameters, keyed by `name` and `in`.
+fn mergeParameters(a: Allocator, shared: []const Value, own: []const Value) Allocator.Error![]Value {
+    var merged: std.ArrayList(Value) = .empty;
+    for (shared) |parameter| try addParameter(a, &merged, parameter, false);
+    for (own) |parameter| try addParameter(a, &merged, parameter, true);
+    return merged.items;
+}
+
+fn addParameter(a: Allocator, merged: *std.ArrayList(Value), parameter: Value, overwrite: bool) Allocator.Error!void {
+    if (parameter != .object) return;
+    const name = stringField(parameter, "name") orelse "";
+    const location = stringField(parameter, "in") orelse "";
+    for (merged.items, 0..) |existing, index| {
+        if (!std.mem.eql(u8, stringField(existing, "name") orelse "", name)) continue;
+        if (!std.mem.eql(u8, stringField(existing, "in") orelse "", location)) continue;
+        if (overwrite) merged.items[index] = parameter;
+        return;
+    }
+    try merged.append(a, parameter);
+}
 
 /// An operation in the document.
 const Entry = struct {

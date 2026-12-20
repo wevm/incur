@@ -708,6 +708,250 @@ describe('generateCommands', () => {
   })
 })
 
+type OpenAPISpecInput = Openapi.OpenAPISpec & {
+  components?:
+    | (NonNullable<Openapi.OpenAPISpec['components']> & {
+        parameters?: Record<string, unknown> | undefined
+      })
+    | undefined
+}
+
+describe('Path Item parameters', () => {
+  function recordingCli(openapi: OpenAPISpecInput) {
+    const calls: Request[] = []
+    const cli = Cli.create('test', { description: 'test' }).command('api', {
+      fetch(request) {
+        calls.push(request)
+        const url = new URL(request.url)
+        return Response.json({
+          path: url.pathname,
+          query: Object.fromEntries(url.searchParams),
+          report: request.headers.get('x-report'),
+        })
+      },
+      openapi,
+    })
+    return { calls, cli }
+  }
+
+  const reportSpec = {
+    openapi: '3.1.0',
+    info: { title: 'Reports', version: '1.0.0' },
+    paths: {
+      '/reports/{reportId}': {
+        parameters: [
+          { in: 'path', name: 'reportId', required: true, schema: { type: 'string' } },
+          { in: 'query', name: 'period', required: true, schema: { type: 'string' } },
+          { in: 'header', name: 'X-Report', schema: { type: 'string' } },
+        ],
+        get: {
+          operationId: 'getReport',
+          summary: 'Get a report',
+          responses: { '200': { description: 'OK' } },
+        },
+      },
+    },
+  } as const
+
+  test('inherits Path Item path, query, and header parameters', async () => {
+    const { calls, cli } = recordingCli(reportSpec)
+    const { output } = await serve(cli, [
+      'api',
+      'getReport',
+      '42',
+      '--period',
+      'weekly',
+      '--x-report',
+      'abc',
+      '--format',
+      'json',
+    ])
+    expect(json(output)).toEqual({
+      path: '/reports/42',
+      query: { period: 'weekly' },
+      report: 'abc',
+    })
+    expect(calls).toHaveLength(1)
+  })
+
+  test('rejects a missing inherited Path Item parameter before fetching', async () => {
+    const { calls, cli } = recordingCli(reportSpec)
+    const missingPath = await serve(cli, ['api', 'getReport'])
+    expect(missingPath.exitCode).toBe(1)
+    const missingQuery = await serve(cli, ['api', 'getReport', '42'])
+    expect(missingQuery.exitCode).toBe(1)
+    expect(calls).toHaveLength(0)
+  })
+
+  test('lets an operation parameter override a Path Item parameter with the same name and in', async () => {
+    const { calls, cli } = recordingCli({
+      openapi: '3.1.0',
+      info: { title: 'Reports', version: '1.0.0' },
+      paths: {
+        '/reports/{reportId}': {
+          parameters: [
+            {
+              in: 'path',
+              name: 'reportId',
+              required: true,
+              description: 'Shared report id',
+              schema: { type: 'string' },
+            },
+            {
+              in: 'query',
+              name: 'period',
+              required: true,
+              description: 'Shared period',
+              schema: { type: 'string' },
+            },
+          ],
+          get: {
+            operationId: 'getReport',
+            parameters: [
+              {
+                in: 'query',
+                name: 'period',
+                description: 'Override period',
+                schema: { type: 'string' },
+              },
+            ],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    })
+    const { output } = await serve(cli, ['api', 'getReport', '--help'])
+    expect(output).toContain('--period')
+    expect(output).toContain('Override period')
+    expect(output).not.toContain('Shared period')
+
+    const omitted = await serve(cli, ['api', 'getReport', '42', '--format', 'json'])
+    expect(omitted.exitCode).toBeUndefined()
+    expect(json(omitted.output)).toEqual({ path: '/reports/42', query: {}, report: null })
+    expect(calls).toHaveLength(1)
+  })
+
+  test('does not treat the same name in different locations as a collision', async () => {
+    const { cli } = recordingCli({
+      openapi: '3.1.0',
+      info: { title: 'Reports', version: '1.0.0' },
+      paths: {
+        '/reports/{reportId}': {
+          parameters: [
+            { in: 'path', name: 'reportId', required: true, schema: { type: 'string' } },
+          ],
+          get: {
+            operationId: 'getReport',
+            parameters: [{ in: 'query', name: 'reportId', schema: { type: 'string' } }],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    })
+    const { output } = await serve(cli, [
+      'api',
+      'getReport',
+      '42',
+      '--reportId',
+      'from-query',
+      '--format',
+      'json',
+    ])
+    expect(json(output)).toEqual({
+      path: '/reports/42',
+      query: { reportId: 'from-query' },
+      report: null,
+    })
+  })
+
+  test('resolves $ref parameters on a Path Item', async () => {
+    const { calls, cli } = recordingCli({
+      openapi: '3.1.0',
+      info: { title: 'Reports', version: '1.0.0' },
+      components: {
+        parameters: {
+          ReportId: {
+            name: 'reportId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string' },
+          },
+          Period: {
+            name: 'period',
+            in: 'query',
+            required: true,
+            schema: { type: 'string' },
+          },
+        },
+      },
+      paths: {
+        '/reports/{reportId}': {
+          parameters: [
+            { $ref: '#/components/parameters/ReportId' },
+            { $ref: '#/components/parameters/Period' },
+          ],
+          get: {
+            operationId: 'getReport',
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    })
+    const { output } = await serve(cli, [
+      'api',
+      'getReport',
+      '42',
+      '--period',
+      'weekly',
+      '--format',
+      'json',
+    ])
+    expect(json(output)).toEqual({
+      path: '/reports/42',
+      query: { period: 'weekly' },
+      report: null,
+    })
+    expect(calls).toHaveLength(1)
+  })
+
+  test('uses an inherited Path Item path parameter description in namespace mode', async () => {
+    const commands = await Openapi.generateCommands(
+      {
+        openapi: '3.1.0',
+        info: { title: 'Reports', version: '1.0.0' },
+        paths: {
+          '/reports/{reportId}': {
+            parameters: [
+              {
+                in: 'path',
+                name: 'reportId',
+                required: true,
+                description: 'Report ID',
+                schema: { type: 'string' },
+              },
+            ],
+            get: {
+              operationId: 'getReport',
+              summary: 'Get a report',
+              responses: { '200': { description: 'OK' } },
+            },
+            delete: {
+              operationId: 'deleteReport',
+              summary: 'Delete a report',
+              responses: { '200': { description: 'OK' } },
+            },
+          },
+        },
+      },
+      app.fetch,
+      { config: { mode: 'namespace' } },
+    )
+    const reports = commands.get('reports')!
+    const reportId = '_group' in reports ? reports.commands.get('reportId') : undefined
+    expect(reportId && '_group' in reportId ? reportId.description : undefined).toBe('Report ID')
+  })
+})
+
 describe('cli integration', () => {
   function createCli() {
     return Cli.create('test', { description: 'test' }).command('api', {

@@ -421,6 +421,7 @@ export async function generateCommands(
     ({ method, operation, path }) => config?.include?.({ method, operation, path }) ?? true,
   )
   const operations = config?.versions === 'latest' ? latestVersions(included) : included
+  applyPathItemParameters(paths, operations)
   const namespaceInfo = getNamespaceInfo(operations)
   if (config?.compact) compactOperations(operations)
 
@@ -581,6 +582,46 @@ function openapiOperations(paths: Record<string, Record<string, unknown>>) {
       if (openapiMethods.has(method))
         operations.push({ method, operation: operation as Operation, path, route: path })
   return operations
+}
+
+/**
+ * Copies Path Item parameters onto each operation. An operation parameter with the same `name`
+ * and `in` replaces the Path Item parameter; the same name in a different location stays distinct.
+ */
+function applyPathItemParameters(
+  paths: Record<string, Record<string, unknown>>,
+  operations: OperationEntry[],
+) {
+  for (const entry of operations) {
+    const shared = paths[entry.path]?.parameters
+    if (!Array.isArray(shared) || shared.length === 0) continue
+    entry.operation.parameters = mergeParameters(shared, entry.operation.parameters ?? [])
+  }
+}
+
+/** Merges Path Item parameters with operation parameters, keyed by `name` and `in`. */
+function mergeParameters(shared: readonly unknown[], own: readonly unknown[]): Parameter[] {
+  const merged: Parameter[] = []
+  const index = new Map<string, number>()
+  const add = (value: unknown, override: boolean) => {
+    if (!isParameter(value)) return
+    const key = `${value.name}\0${value.in}`
+    const existing = index.get(key)
+    if (existing === undefined) {
+      index.set(key, merged.length)
+      merged.push(value)
+      return
+    }
+    if (override) merged[existing] = value
+  }
+  for (const parameter of shared) add(parameter, false)
+  for (const parameter of own) add(parameter, true)
+  return merged
+}
+
+function isParameter(value: unknown): value is Parameter {
+  if (!isSchemaObject(value)) return false
+  return typeof value.name === 'string' && typeof value.in === 'string'
 }
 
 /** Leading version segment of a path: `/v2/users` has version `2`. */
