@@ -124,7 +124,8 @@ describe('build', () => {
       expect(contents).toContain(`__INCUR_BINARY_TARGET__="${artifact.target}"`)
       expect(contents).toContain('__INCUR_BINARY_VERSION__="1.2.3"')
       expect(artifact.sha256).toBe(createHash('sha256').update(compressed).digest('hex'))
-      if (!artifact.target.startsWith('windows-'))
+      // Windows has no executable mode bits.
+      if (process.platform !== 'win32' && !artifact.target.startsWith('windows-'))
         expect((await stat(artifact.executable)).mode & 0o111).not.toBe(0)
     }
 
@@ -332,7 +333,8 @@ describe('build', () => {
       "repository='wevm/frog'",
     )
     await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain("tag='frog@1.2.3'")
-    expect((await stat(result.installers!.shell)).mode & 0o111).not.toBe(0)
+    if (process.platform !== 'win32')
+      expect((await stat(result.installers!.shell)).mode & 0o111).not.toBe(0)
   })
 
   test('removes stale managed artifacts and preserves unrelated output files', async () => {
