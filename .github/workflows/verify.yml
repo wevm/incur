@@ -47,7 +47,7 @@ jobs:
           CI: true
 
       - name: Upload coverage reports to Codecov
-        uses: wevm/actions/vendor/codecov/codecov-action/v4.6.0@6b4fb98f9c9354b9cad7356d3b096dd3065093a2
+        uses: wevm/actions/vendor/codecov/codecov-action/v4.6.0@a48ae01b0813ecd847b1edfaaff27c7271c9a6fb
 
   rust:
     name: Rust
@@ -65,7 +65,7 @@ jobs:
         uses: ./.github/actions/install-dependencies
 
       - name: Cache Rust builds
-        uses: wevm/actions/vendor/Swatinem/rust-cache/v2.9.2@6b4fb98f9c9354b9cad7356d3b096dd3065093a2
+        uses: wevm/actions/vendor/Swatinem/rust-cache/v2.9.2@a48ae01b0813ecd847b1edfaaff27c7271c9a6fb
         with:
           workspaces: langs/rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -190,7 +190,7 @@ jobs:
 
       # `execFile` cannot launch the `bun.cmd` shim from node_modules on Windows.
       - name: Set up Bun
-        uses: wevm/actions/vendor/oven-sh/setup-bun/v2.2.0@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac
+        uses: wevm/actions/vendor/oven-sh/setup-bun/v2.2.0@a48ae01b0813ecd847b1edfaaff27c7271c9a6fb
         with:
           bun-version: 1.5.0
 
@@ -218,7 +218,7 @@ jobs:
 
       # Git Bash on the Windows runner has no `unzip`, which the uv install script needs.
       - name: Install uv
-        uses: wevm/actions/vendor/astral-sh/setup-uv/rev-d0cc045d04cc@6b4fb98f9c9354b9cad7356d3b096dd3065093a2
+        uses: wevm/actions/vendor/astral-sh/setup-uv/rev-d0cc045d04cc@a48ae01b0813ecd847b1edfaaff27c7271c9a6fb
         with:
           version: 0.12.9
 
@@ -227,7 +227,7 @@ jobs:
         run: uv run --locked pytest tests/test_skills.py -k "mcp_add" -o addopts=""
 
       - name: Cache Rust builds
-        uses: wevm/actions/vendor/Swatinem/rust-cache/v2.9.2@6b4fb98f9c9354b9cad7356d3b096dd3065093a2
+        uses: wevm/actions/vendor/Swatinem/rust-cache/v2.9.2@a48ae01b0813ecd847b1edfaaff27c7271c9a6fb
         with:
           workspaces: langs/rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
