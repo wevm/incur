@@ -70,6 +70,7 @@ export function apply(data: unknown, paths: FilterPath[]): unknown {
     const key = paths[0]![0]!.key
     if (Array.isArray(data)) return data.map((item) => apply(item, paths))
     if (typeof data === 'object' && data !== null) {
+      if (!Object.hasOwn(data, key)) return undefined
       const val = (data as Record<string, unknown>)[key]
       if (typeof val !== 'object' || val === null) return val
       return { [key]: val }
@@ -94,6 +95,7 @@ function merge(
   const segment = segments[index]!
 
   if ('key' in segment) {
+    if (!Object.hasOwn(data, segment.key)) return
     const val = (data as Record<string, unknown>)[segment.key]
     if (val === undefined) return
 
