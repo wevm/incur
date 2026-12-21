@@ -298,6 +298,24 @@ def _params(operation: dict[str, Json], location: str) -> list[dict[str, Json]]:
     return [p for p in items if isinstance(p, dict) and p.get("in") == location]
 
 
+def _merge_parameters(shared: Json, own: Json) -> list[dict[str, Json]]:
+    """Path Item parameters, overridden by the operation when `name` and `in` match."""
+    merged: list[dict[str, Json]] = []
+    index: dict[tuple[Json, Json], int] = {}
+    for override, listed in ((False, shared), (True, own)):
+        for parameter in listed if isinstance(listed, list) else []:
+            if not isinstance(parameter, dict):
+                continue
+            key = (parameter.get("name"), parameter.get("in"))
+            found = index.get(key)
+            if found is None:
+                index[key] = len(merged)
+                merged.append(parameter)
+            elif override:
+                merged[found] = parameter
+    return merged
+
+
 def _str(value: Json | None) -> str | None:
     return value if isinstance(value, str) else None
 
@@ -326,6 +344,14 @@ def commands(
         ]
     if config.versions == "latest":
         operations = _latest(operations)
+    items = paths if isinstance(paths, dict) else {}
+    for o in operations:
+        item = items.get(o.path)
+        shared = item.get("parameters") if isinstance(item, dict) else None
+        if isinstance(shared, list) and shared:
+            o.operation["parameters"] = list[Json](
+                _merge_parameters(shared, o.operation.get("parameters"))
+            )
     counts: dict[str, int] = {}
     parents: set[str] = set()
     for o in operations:
