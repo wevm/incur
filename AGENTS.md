@@ -44,7 +44,9 @@
 - **Keep release sets coherent** — remove stale managed artifacts before publishing a completed build while preserving unrelated output files.
 - **Mark generated installers** — replace or clean `install.sh` and `install.ps1` only when their Incur marker is present; reject collisions with unmanaged files.
 - **Pin generated installers** — a mutable latest-release URL may select an installer, but the generated script must download binary assets from its embedded exact release tag.
-- **Release from one Linux action** — run `release@v1` as a step on `ubuntu-latest` with `contents: write`; it cross-compiles unsigned assets for every target.
+- **Compile the host target ahead of time** — Bun 1.5 cannot cross-compile ahead of time, so `incur build` passes `--aot` only for the build computer's target and `--no-aot` for the rest. `aot: true` rejects other-platform targets before compiling.
+- **Test binaries on each platform** — the `binaries` CI job runs the standalone-binary tests on every native runner, because each one can only compile its own target ahead of time.
+- **Release from one Linux action** — run `release@v1` as a step on `ubuntu-latest` with `contents: write`; it compiles the runner's Linux target ahead of time and cross-compiles the other unsigned assets with the JIT.
 - **Infer release action inputs** — default to `./src/bin.ts`, derive the CLI name and stable version, and treat `entry`, `name`, and `release_tag` as overrides.
 - **Append to existing releases** — default to the latest published release, require its tag to match the package version, and never create or modify releases or tags.
 - **Trust action release inputs** — install, build, and upload share one job's write permission; `persist-credentials: false` does not create a permission boundary.

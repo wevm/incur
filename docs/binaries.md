@@ -4,8 +4,8 @@ Incur compiles a TypeScript or JavaScript CLI into standalone executables for
 macOS, Linux, and Windows. Each executable includes the Bun runtime. Users do
 not need Node.js, Bun, Incur, or a package installation to run the executable.
 
-The build computer must have Bun. Pin the Bun version in release automation.
-This keeps the compiler version the same for all targets.
+The build computer must have Bun 1.5 or later. Pin the Bun version in release
+automation. This keeps the compiler version the same for all targets.
 
 ## Build
 
@@ -63,6 +63,41 @@ pnpm exec incur build ./src/bin.ts \
 ```
 
 If one target fails, Incur fails the command.
+
+## Ahead-of-time compilation
+
+Incur compiles the target of the build computer ahead of time with
+[`bun compile`](https://bun.sh/blog/release-notes/bun-v1.5.0#bun-compile). The
+executable contains machine code instead of JavaScript source, so it starts
+faster, uses less CPU, and is about half the size.
+
+Bun cannot cross-compile ahead of time. Incur bundles every other target with
+Bun's JIT runtime, as `bun build --compile` does. For example, a build on a
+Linux x64 glibc computer compiles `linux-x64-glibc-baseline` ahead of time and
+the other seven targets with the JIT. The JSON output reports `aot` for each
+artifact.
+
+To compile every target ahead of time, build each target on its own platform:
+
+```sh
+# On an Apple silicon Mac
+pnpm exec incur build ./src/bin.ts --target darwin-arm64 --aot
+```
+
+`--aot` fails before compiling if a selected target belongs to another
+platform. `--no-aot` bundles every target with the JIT.
+
+An ahead-of-time build differs from a JIT build:
+
+- Type errors in the CLI fail the build.
+- The executable does not read `.env` or `bunfig.toml`.
+- `import()` loads only code that was in the build. Incur embeds filesystem
+  commands, so `cli.fs()` keeps working.
+- Files read with `node:fs` or `Bun.file()` are not embedded.
+- Packages that replace built-in methods or hook the module loader, such as
+  OpenTelemetry's auto-instrumentation, do not work.
+
+Use `--no-aot` if your CLI depends on any of these.
 
 ## Installers
 
@@ -306,6 +341,8 @@ The action:
 3. Detects npm, pnpm, or Bun.
 4. Installs the project dependencies.
 5. Uses the pinned Bun version to compile all eight unsigned targets on Linux.
+   The Linux target of the runner is compiled ahead of time. The other targets
+   use the JIT.
 6. Verifies all eight `.gz` release assets against `SHA256SUMS`.
 7. Checks the syntax of both installer scripts.
 8. Tests the matching Linux glibc executable on the runner.

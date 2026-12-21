@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 function exec(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: 30_000 }, (error, stdout, stderr) => {
+    execFile(cmd, args, { timeout: 60_000 }, (error, stdout, stderr) => {
       if (error) reject(new Error(stderr?.trim() || stdout?.trim() || error.message))
       else resolve({ stdout, stderr })
     })
@@ -16,17 +16,20 @@ let dir: string
 let bin: string
 let marker: string
 
-describe('bun build --compile', () => {
+describe.each([
+  ['bun build --compile --no-aot', ['build', '--compile', '--no-aot']],
+  ['bun build --compile --aot', ['build', '--compile', '--aot']],
+])('%s', (_name, flags) => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'incur-bun-'))
-    bin = join(dir, 'test-cli')
+    bin = join(dir, process.platform === 'win32' ? 'test-cli.exe' : 'test-cli')
     marker = join(dir, 'updated')
     const src = join(dir, 'cli.ts')
 
     await writeFile(
       src,
       `
-import { Cli, z } from '${join(import.meta.dirname, 'index.ts')}'
+import { Cli, z } from ${JSON.stringify(join(import.meta.dirname, 'index.ts'))}
 import { writeFile } from 'node:fs/promises'
 
 const cli = Cli.create('test-cli', {
@@ -60,7 +63,7 @@ cli.serve()
 `,
     )
 
-    await exec('bun', ['build', src, '--compile', '--outfile', bin])
+    await exec('bun', [...flags, src, '--outfile', bin])
   }, 60_000)
 
   afterAll(async () => {
@@ -96,24 +99,16 @@ cli.serve()
 
   test('serves MCP over stdio (lazy MCP SDK import)', async () => {
     const { stdout } = await exec(bin, ['mcp', 'doctor', '--json'])
-    expect(JSON.parse(stdout)).toMatchInlineSnapshot(`
-      {
-        "errors": [],
-        "ok": true,
-        "toolCount": 2,
-        "tools": [
-          {
-            "description": "Echo a message",
-            "name": "echo",
-          },
-          {
-            "description": "Health check",
-            "name": "ping",
-          },
-        ],
-        "warnings": [],
-      }
-    `)
+    expect(JSON.parse(stdout)).toEqual({
+      errors: [],
+      ok: true,
+      toolCount: 2,
+      tools: [
+        { description: 'Echo a message', name: 'echo' },
+        { description: 'Health check', name: 'ping' },
+      ],
+      warnings: [],
+    })
   })
 
   test('updates through a custom binary provider', async () => {
