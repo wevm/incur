@@ -244,3 +244,10 @@ describe('apply', () => {
     `)
   })
 })
+
+test('apply ignores inherited Object.prototype keys', () => {
+  expect(Filter.apply({ name: 'alice' }, Filter.parse('toString'))).toBeUndefined()
+  expect(Filter.apply({ name: 'alice' }, Filter.parse('name,toString,constructor'))).toEqual({
+    name: 'alice',
+  })
+})
