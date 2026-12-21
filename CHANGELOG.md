@@ -1,5 +1,11 @@
 # incur
 
+## 0.13.0
+
+### Minor Changes
+
+- b681060: `incur build` compiles the build computer's target ahead of time with Bun 1.5's `bun compile`, and bundles other targets with the JIT runtime. Added `--aot` to require ahead-of-time compilation for every selected target and `--no-aot` to turn it off. Each artifact reports `aot`. The release action now defaults to Bun 1.5.0.
+
 ## 0.12.1
 
 ### Patch Changes
