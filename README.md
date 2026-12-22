@@ -521,6 +521,8 @@ cli.command(Cli.create('admin', { mcp: false }).command('reset', { run: () => re
 
 Both `/mcp` and `--mcp` speak [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) and the earlier `initialize` handshake. 2026-07-28 clients call `server/discover` or send any request directly, with the protocol version and client capabilities in each request's `_meta` (and the `MCP-Protocol-Version` and `Mcp-Method` headers over HTTP). Each such request is served on its own, even when `mcp.stateless` is `false`.
 
+`c.meta` holds the `_meta` of the MCP `tools/call` request a command runs for, without the protocol's own `io.modelcontextprotocol/*` envelope keys, in commands and middleware. Clients put their call and session ids there, such as Claude Code's `claudecode/toolUseId`. It is `undefined` outside MCP.
+
 A command's `mcp` settings can also give its tool a `title` and `icons`, and `headers` that ask 2026-07-28 HTTP clients to mirror an argument or option into an `Mcp-Param-*` header, so proxies can route on it without reading the body. `mcp.cache` sets how long clients may cache `tools/list` and `server/discover`:
 
 ```ts

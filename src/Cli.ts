@@ -4396,6 +4396,8 @@ type CommandDefinition<
     formatExplicit: boolean
     /** Parsed global options from the CLI-level globals schema. */
     globals: InferOutput<globals>
+    /** The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's own `io.modelcontextprotocol/*` envelope keys; undefined elsewhere. */
+    meta?: Record<string, unknown> | undefined
     /** The CLI name. */
     name: string
     /** Return a success result with optional metadata (e.g. CTAs). */

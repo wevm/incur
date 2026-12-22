@@ -283,6 +283,8 @@ A command's `mcp` settings take `title`, `icons`, and `headers` (`{ region: 'Reg
 
 `await c.elicit({ message, schema })` asks the MCP client's user for form input (flat, non-sensitive fields) and `await c.elicit.url({ message, url })` sends them to a URL. Each answers the tool call with `input_required`; the client retries with the answer and the command reruns from the start. Outside MCP, or when the client lacks the mode, it fails with `ELICITATION_UNSUPPORTED`.
 
+`c.meta` holds the `_meta` of the MCP `tools/call` request a command runs for, without the protocol's own `io.modelcontextprotocol/*` envelope keys, in commands and middleware. Clients put their call and session ids there, such as Claude Code's `claudecode/toolUseId`. It is `undefined` outside MCP.
+
 ## Arguments & Options
 
 All schemas use Zod. Arguments are positional (assigned by schema key order). Options are named flags.

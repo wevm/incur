@@ -173,6 +173,7 @@ fn terminal(
                         format: c.format,
                         format_explicit: c.format_explicit,
                         globals: c.globals,
+                        meta: c.meta,
                         name: c.name,
                         options: parsed.options,
                         request: c.request,

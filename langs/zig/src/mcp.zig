@@ -397,6 +397,8 @@ const Server = struct {
     modern: bool = false,
     /// Elicitation for the tool call being answered.
     elicitation: ?*Elicitation = null,
+    /// The `_meta` commands receive for the tool call being answered.
+    meta: ?Value = null,
 
     fn init(a: Allocator, cli: *Cli, process: *const Process, direct: bool, defaults: Defaults) Allocator.Error!union(enum) { ok: Server, err: Error } {
         const settings = cli.options.mcp orelse cli_.Mcp{};
@@ -457,6 +459,8 @@ const Server = struct {
             }
             s.elicitation = if (elicitation) |*e| e else null;
             defer s.elicitation = null;
+            s.meta = try modern.commandMeta(a, params);
+            defer s.meta = null;
             const value = try s.call(name, params) orelse
                 return try rpcError(a, id, -32602, try std.fmt.allocPrint(a, "Tool {s} not found", .{name}));
             break :result if (elicitation) |e| e.pending orelse value else value;
@@ -794,6 +798,7 @@ const Server = struct {
             .format_explicit = true,
             .globals = globals,
             .request = s.request,
+            .meta = s.meta,
             .elicitation = s.elicitation,
             .sink = .{ .context = &collector, .consume = Collector.consume },
         };

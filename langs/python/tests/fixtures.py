@@ -1738,6 +1738,10 @@ def ask() -> incur.Cli:
             return {"name": given.action}
         return {"name": f"{given.content.title} {given.content.name}"}
 
+    @cli.command("meta", description="Read the request's `_meta`")
+    def meta(c: Context) -> Data:
+        return {"meta": c.meta}
+
     @cli.command("watch", description="Ask while streaming")
     async def watch(c: Context) -> AsyncStream:
         yield {"step": "start"}
