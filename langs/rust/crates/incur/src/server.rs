@@ -410,6 +410,7 @@ impl Cli {
                     format: Format::Json,
                     format_explicit: true,
                     globals,
+                    meta: None,
                     name: self.name.clone(),
                     request: Some(request),
                     vars: self.vars.clone(),

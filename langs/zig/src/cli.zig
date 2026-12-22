@@ -2397,6 +2397,8 @@ pub const Exec = struct {
     globals: Value,
     /// The HTTP request, for commands served over HTTP.
     request: ?*const http.Request = null,
+    /// The MCP request's `_meta`.
+    meta: ?Value = null,
     /// Elicitation for a 2026-07-28 MCP tool call.
     elicitation: ?*@import("elicit.zig").Elicitation = null,
     /// Consumes streams.
@@ -2428,6 +2430,7 @@ pub const Exec = struct {
             .vars = &vars,
             .version = cli.options.version,
             .request = e.request,
+            .meta = e.meta,
             .failure = &failure,
         };
         const cli_env = if (cli.options.env) |env| try parser.parseEnv(a, env, e.process.env) else parser.Result(Value){ .ok = .{ .object = &.{} } };
@@ -2513,6 +2516,7 @@ const Step = struct {
             .vars = c.vars,
             .version = c.version,
             .request = c.request,
+            .meta = c.meta,
             .failure = c.failure,
             .elicitation = e.elicitation,
             .process = e.process,

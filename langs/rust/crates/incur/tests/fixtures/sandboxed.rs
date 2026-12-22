@@ -740,6 +740,12 @@ pub(crate) fn ask() -> Cli {
                 }),
         )
         .command(
+            "meta",
+            Command::new()
+                .description("Read the request's `_meta`")
+                .run(|c: Context| data(json!({ "meta": c.meta.as_deref() }))),
+        )
+        .command(
             "watch",
             Command::new()
                 .description("Ask while streaming")

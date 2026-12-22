@@ -114,6 +114,22 @@ fn meta(params: &Map<String, Value>) -> Option<&Map<String, Value>> {
     params.get("_meta").and_then(Value::as_object)
 }
 
+/// The `_meta` commands receive, as the SDK hands it to tools: without the reserved envelope
+/// keys, with `progressToken` first, and `None` when it held only reserved keys.
+pub(crate) fn command_meta(params: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let meta = meta(params)?;
+    let token = meta.get_key_value("progressToken");
+    let rest = meta
+        .iter()
+        .filter(|(key, _)| *key != "progressToken" && !RESERVED.contains(&key.as_str()));
+    let out: Map<_, _> = token
+        .into_iter()
+        .chain(rest)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (meta.is_empty() || !out.is_empty()).then_some(out)
+}
+
 /// Whether params name a protocol version in `_meta`.
 pub(crate) fn has_claim(params: &Map<String, Value>) -> bool {
     meta(params).is_some_and(|meta| meta.contains_key(VERSION_KEY))

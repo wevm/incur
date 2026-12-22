@@ -10,7 +10,7 @@ use futures_core::Stream;
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::elicit::Elicit;
 use crate::errors::{CtaBlock, Error};
@@ -98,6 +98,9 @@ pub struct Context<A = (), O = (), E = ()> {
     pub format_explicit: bool,
     /// Global options, as parsed JSON.
     pub globals: Value,
+    /// The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's own
+    /// `io.modelcontextprotocol/*` envelope keys. `None` elsewhere.
+    pub meta: Option<Arc<Map<String, Value>>>,
     /// The CLI name.
     pub name: String,
     /// Named options.
@@ -402,6 +405,8 @@ pub(crate) struct Invocation {
     pub(crate) format_explicit: bool,
     /// Parsed globals.
     pub(crate) globals: Value,
+    /// The MCP request's `_meta`.
+    pub(crate) meta: Option<Arc<Map<String, Value>>>,
     /// CLI name.
     pub(crate) name: String,
     /// Parsed options.
@@ -426,6 +431,7 @@ impl Invocation {
             format: self.format,
             format_explicit: self.format_explicit,
             globals: self.globals,
+            meta: self.meta,
             name: self.name,
             options,
             request: self.request,
@@ -705,6 +711,9 @@ pub struct MiddlewareContext {
     pub format_explicit: bool,
     /// Global options, as parsed JSON.
     pub globals: Value,
+    /// The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's own
+    /// `io.modelcontextprotocol/*` envelope keys. `None` elsewhere.
+    pub meta: Option<Arc<Map<String, Value>>>,
     /// The CLI name.
     pub name: String,
     /// The HTTP request, when the command runs through [`Cli::fetch`](crate::Cli::fetch) or MCP
