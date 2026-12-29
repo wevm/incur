@@ -133,6 +133,16 @@ cd ../.. && node --import tsx langs/_differential/compare.ts /tmp/blood-cases   
 `incur/` is the library, `tests/` its tests and fixtures, and `examples/` the programs the README
 links.
 
+## Benchmarks
+
+`bench/ports.ts` builds the npm example of every port in release mode, checks that all of them print
+the same bytes, and reports time to first output, time to exit, CPU time, peak memory, and size. It
+runs on Linux with every port's toolchain on `PATH`; compare numbers only within one run.
+
+```sh
+node --import tsx bench/ports.ts --runs 200
+```
+
 ## Debugging
 
 - `INCUR_DIFFERENTIAL_DUMP=/tmp/failures.txt` writes every differing case to a file, in every port.
