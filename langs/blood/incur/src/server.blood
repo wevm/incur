@@ -1,0 +1,254 @@
+/// The CLI over HTTP: commands at their paths, MCP at `/mcp`, the OpenAPI document and Agent Skills
+/// discovery.
+namespace incur
+
+/// A CLI that answers HTTP requests, with the state it keeps between them.
+///
+/// ```blood
+/// let server = incur.Server.new(move cli)
+/// let response = server.handle(request) { mut c => run(mut c) }
+/// ```
+pub struct Server {
+    /// The CLI, whose generated groups load with the first request.
+    pub cli: Cli
+    /// The MCP session, used unless `Mcp.stateless` is set.
+    pub session: incur.mcp.Session = incur.mcp.Session {}
+}
+
+/// Returns a server for a CLI.
+pub fn Server.new(move cli: Cli) -> Server { Server { cli } }
+
+/// Answers a request. `run` handles the commands that do not store their own handler.
+pub fn Server.handle(
+    mut server: Server,
+    request: incur.http.Request,
+    run: (mut Context) -> Outcome,
+) -> incur.http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, Fetch } {
+    let start = std.sys.Clock.now()
+    // Groups that fail to load stay empty and are tried again with the next request.
+    let _ = try server.cli.load(.None)
+    let url = incur.http.Url.parse(request.url) ?? incur.http.Url { scheme: "http", host: "localhost", path: "/" }
+    let parts = [part.clone() for part in url.path.split("/") if !part.is_empty()]
+    let get = request.method == "GET"
+    if parts.len() == 1 && parts[0] == "mcp" { return incur.mcp.handle_http(server.cli, mut server.session, request, run) }
+    if get {
+        match std.text.join(parts, "/") {
+            "openapi.json" | ".well-known/openapi.json" => return cached(incur.json.stringify(incur.openapi.from_cli(server.cli)), "application/json"),
+            "openapi.yml" | "openapi.yaml" => return cached(incur.yaml.stringify_aliased(incur.openapi.from_cli(server.cli)), "application/yaml"),
+            _ => {}
+        }
+        if parts.len() >= 3 && parts[0] == ".well-known" && (parts[1] == "agent-skills" || parts[1] == "skills") { return serve_skills(server.cli, url, parts) }
+    }
+    let call = HttpCall { cli: server.cli, request, start }
+    call.resolve(parts, request_options(url, request), run)
+}
+
+/// Returns a response clients may cache for five minutes.
+priv fn cached(body: str, content_type: str) -> incur.http.Response {
+    let response = incur.http.Response.text(body, 200, .Some(content_type.clone()))
+    response.headers.set("cache-control", "public, max-age=300")
+    response
+}
+
+/// Reads options from the query of a `GET` request, or from a JSON body.
+priv fn request_options(url: incur.http.Url, request: incur.http.Request) -> Value {
+    if request.method == "GET" {
+        let out = Object.new()
+        for pair in incur.http.SearchParams.parse(url.query).list { out.put_str(pair.0, pair.1) }
+        return .Object(out)
+    }
+    if !(request.headers.get("content-type") ?? "").contains("application/json") { return Value.empty_object() }
+    incur.json.parse(request.body.clone() ?? "") ?? Value.empty_object()
+}
+
+/// Answers Agent Skills discovery: the v0.2.0 index at `/.well-known/agent-skills/`, the v0.1.0
+/// index at `/.well-known/skills/`, and each `SKILL.md`.
+priv fn serve_skills(cli: Cli, url: incur.http.Url, parts: [str]) -> incur.http.Response {
+    let manifest = cli.manifest()
+    let command: Option<str> = if cli.options.sync is .Some(sync) { sync.command.clone() } else { .None }
+    let skills: Vec<incur.skill.Discovered> = []
+    for file in incur.skill.split(cli.name, manifest.commands, manifest.groups, 1.0, command) {
+        let name = if file.dir.is_empty() { cli.name.clone() } else { file.dir.clone() }
+        skills.push(incur.skill.Discovered { name, description: file.description.clone(), content: file.content.clone() })
+    }
+    if parts.len() == 3 && parts[2] == "index.json" {
+        if parts[1] == "agent-skills" { return cached(incur.json.stringify(incur.skill.discovery(url.origin(), skills)), "application/json") }
+        let items: Vec<Value> = []
+        for skill in skills {
+            let item = Object.new()
+            item.put_str("name", skill.name)
+            item.put_str("description", skill.description)
+            item.put("files", Value.from_strs(["SKILL.md"]))
+            items.push(.Object(item))
+        }
+        let index = Object.new()
+        index.put("skills", .Array(items))
+        return cached(incur.json.stringify(.Object(index)), "application/json")
+    }
+    if parts.len() == 4 && parts[3] == "SKILL.md" {
+        for skill in skills {
+            if skill.name == parts[2] { return cached(skill.content, "text/markdown") }
+        }
+    }
+    incur.http.Response.text("Not Found", 404, .Some("text/plain;charset=UTF-8"))
+}
+
+/// A command invocation over HTTP.
+@derive(Copy)
+priv struct HttpCall {
+    cli: view Cli
+    request: view incur.http.Request
+    /// When the request arrived, on the monotonic clock.
+    start: u64
+}
+
+/// Finds the command a path names and runs it. Segments after the command are its arguments.
+priv fn HttpCall.resolve(
+    call: HttpCall,
+    parts: Vec<str>,
+    options: Value,
+    run: (mut Context) -> Outcome,
+) -> incur.http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, Fetch } {
+    if parts.is_empty() {
+        if call.cli.options.root is .Some(root) { return call.execute(root, [], call.cli.name, [], options, run) }
+        return call.not_found("No root command defined.", "/")
+    }
+    let commands = call.cli.commands.clone()
+    let middleware: Vec<fn(mut Context) -> Option<Error>> = []
+    let index: u64 = 0
+    loop {
+        let token = parts[index].clone()
+        let entry = find_entry(commands, token)
+        if entry.is_none() {
+            let parent = call.cli.name.clone()
+            for part in parts[..index] { parent.push(" $part") }
+            let hint = if incur.cli.suggest(token, [named.name.clone() for named in commands]) is .Some(name) { " Did you mean '$name'?" } else { "" }
+            return call.not_found("'$token' is not a command for '$parent'.$hint", token)
+        }
+        index += 1
+        let path = std.text.join(parts[..index].to_vec(), " ")
+        match entry {
+            .Some(.Command(command)) => return call.execute(command.get(), middleware, path, parts[index..].to_vec(), options, run),
+            .Some(.Gateway(gateway)) => {
+                return try { incur.fetch.send(gateway.get().fetch, call.request.to_owned())? } catch {
+                    FetchFailed {} => call.envelope(false, .Some(Error.new("fetch failed").to_value()), "", .None, 500)
+                }
+            }
+            .Some(.Group(group)) => {
+                let child = group.get()
+                middleware.append_cloned(child.middleware)
+                if index == parts.len() {
+                    if child.options.root is .Some(root) { return call.execute(root, middleware, path, [], options, run) }
+                    return call.not_found("'$path' is a command group. Specify a subcommand.", path)
+                }
+                // A segment that resembles no subcommand is an argument of the group's root command.
+                if child.options.root is .Some(root) && index_of(child.commands, parts[index]).is_none() {
+                    if incur.cli.suggest(parts[index], [named.name.clone() for named in child.commands]).is_none() {
+                        return call.execute(root, middleware, path, parts[index..].to_vec(), options, run)
+                    }
+                }
+                commands = child.commands.clone()
+            }
+            .Some(.Alias(_)) | .None => {}
+        }
+    }
+}
+
+/// Returns the entry with a name, following an alias to its command.
+priv fn find_entry(commands: [Named], name: str) -> Option<Entry> {
+    let .Some(at) = index_of(commands, name) else { return .None }
+    if commands[at].entry is .Alias(target) { return find_entry(commands, target) }
+    .Some(commands[at].entry.clone())
+}
+
+/// Runs a command with path arguments and options from the query or body.
+priv fn HttpCall.execute(
+    call: HttpCall,
+    command: Command,
+    middleware: Vec<fn(mut Context) -> Option<Error>>,
+    path: str,
+    tokens: Vec<str>,
+    given: Value,
+    run: (mut Context) -> Outcome,
+) -> incur.http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, Fetch } {
+    let globals = Value.empty_object()
+    let options = given.clone()
+    if call.cli.options.globals is .Some(ty) {
+        let raw = Object.new()
+        let rest = Object.new()
+        if given is .Object(object) {
+            for entry in object.entries {
+                if ty.field(entry.key).is_some() { raw.put(entry.key, entry.value.clone()) } else { rest.put(entry.key, entry.value.clone()) }
+            }
+        }
+        options = .Object(rest)
+        globals = try { incur.parser.validate(ty, .Object(raw))? } catch {
+            e => {
+                let message = std.text.join([field.message.clone() for field in e.field_errors], "; ")
+                return call.envelope(false, .Some(Error { code: "VALIDATION_ERROR", message }.to_value()), path, .None, 400)
+            }
+        }
+    }
+    let c = Context {
+        agent: true,
+        command: path.clone(),
+        display_name: call.cli.name.clone(),
+        format: .Json,
+        format_explicit: true,
+        globals,
+        request: .Some(call.request.to_owned()),
+    }
+    match execute(call.cli.to_owned(), command, middleware, .Split { tokens: tokens.clone(), options }, mut c, run) {
+        .Data { value, cta } => call.envelope(true, value, path, cta, 200),
+        .Failure(e) => call.envelope(false, .Some(e.to_value()), path, e.cta, if e.code == "VALIDATION_ERROR" { 400 } else { 500 }),
+        .Stream { chunks, cta } => incur.http.Response.text(call.ndjson(chunks, path, cta), 200, .Some("application/x-ndjson")),
+    }
+}
+
+/// Renders a stream as NDJSON records, up to its first failure.
+priv fn HttpCall.ndjson(call: HttpCall, chunks: [Chunk], path: str, cta: Option<CtaBlock>) -> str needs { std.sys.Clock } {
+    let out = ""
+    for chunk in chunks {
+        match chunk {
+            .Data(value) => push_record(mut out, [("type", .Str("chunk")), ("data", incur.json.normalize(value.clone()))]),
+            .Failure(e) => {
+                push_record(mut out, [("type", .Str("error")), ("ok", .Bool(false)), ("error", e.to_value()), ("meta", call.meta(path, e.cta))])
+                return out
+            }
+        }
+    }
+    push_record(mut out, [("type", .Str("done")), ("ok", .Bool(true)), ("meta", call.meta(path, cta))])
+    out
+}
+
+priv fn push_record(mut out: str, move entries: Vec<(str, Value)>) { out.push("${incur.json.stringify(incur.mcp.modern.object(entries))}\n") }
+
+/// Returns the `meta` object of a response.
+priv fn HttpCall.meta(call: HttpCall, path: str, cta: Option<CtaBlock>) -> Value needs { std.sys.Clock } {
+    let out = Object.new()
+    out.put_str("command", path)
+    out.put_str("duration", "${(std.sys.Clock.now() - call.start) / 1_000_000}ms")
+    if FormattedCtaBlock.from_block(call.cli.name, cta) is .Some(block) { out.put("cta", block.to_value()) }
+    .Object(out)
+}
+
+/// Returns a JSON envelope response.
+priv fn HttpCall.envelope(
+    call: HttpCall,
+    ok: bool,
+    body: Option<Value>,
+    path: str,
+    cta: Option<CtaBlock>,
+    status: u16,
+) -> incur.http.Response needs { std.sys.Clock } {
+    let out = Object.new()
+    out.put("ok", .Bool(ok))
+    if body is .Some(value) { out.put(if ok { "data" } else { "error" }, value.clone()) }
+    out.put("meta", call.meta(path, cta))
+    incur.http.Response.json(.Object(out), status)
+}
+
+/// Returns a 404 for an unknown command.
+priv fn HttpCall.not_found(call: HttpCall, message: str, path: str) -> incur.http.Response needs { std.sys.Clock } {
+    call.envelope(false, .Some(Error { code: "COMMAND_NOT_FOUND", message: message.clone() }.to_value()), path, .None, 404)
+}

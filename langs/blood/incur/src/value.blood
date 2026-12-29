@@ -1,0 +1,154 @@
+/// JSON values with exact integers and insertion-ordered objects.
+namespace incur
+
+/// A JSON value.
+///
+/// Integers keep their exact value in every output format. Floats format as JavaScript's
+/// `String(number)` does, so `1e21` prints as `1e+21` and `0.1` as `0.1`.
+pub enum Value {
+    /// `null`.
+    Null
+    /// `true` or `false`.
+    Bool(bool)
+    /// An integer.
+    Int(i64)
+    /// An integer outside the `i64` range, as decimal digits with an optional leading `-`.
+    BigInt(str)
+    /// A floating-point number. Non-finite floats print as `null`, as in `JSON.stringify`.
+    Float(f64)
+    /// A string.
+    Str(str)
+    /// An array.
+    Array(Vec<Value>)
+    /// An object, in key order.
+    Object(Object)
+}
+
+/// An object property.
+pub struct Property {
+    pub key: str
+    pub value: Value
+}
+
+/// A JSON object that keeps insertion order, and the position of a key that is set again.
+pub struct Object {
+    pub entries: Vec<Property> = []
+}
+
+/// Returns an empty object.
+pub fn Object.new() -> Object { Object {} }
+
+/// Sets a property, replacing an existing value in place.
+pub fn Object.put(mut o: Object, key: str, move value: Value) {
+    for i in 0..o.entries.len() {
+        if o.entries[i].key == key {
+            o.entries[i].value = move value
+            return
+        }
+    }
+    o.entries.push(Property { key: key.clone(), value: move value })
+}
+
+/// Sets a string property.
+pub fn Object.put_str(mut o: Object, key: str, value: str) { o.put(key, .Str(value.clone())) }
+
+/// Sets a string property when `value` is present.
+pub fn Object.put_str_if_some(mut o: Object, key: str, value: Option<str>) {
+    if value is .Some(text) { o.put_str(key, text) }
+}
+
+/// Borrows a property.
+pub fn Object.get_view(o: Object, key: str) -> Option<view Value> {
+    for i in 0..o.entries.len() {
+        if o.entries[i].key == key { return .Some(o.entries[i].value) }
+    }
+    .None
+}
+
+/// Whether a property exists.
+pub fn Object.contains(o: Object, key: str) -> bool { o.get_view(key).is_some() }
+
+/// The number of properties.
+pub fn Object.len(o: Object) -> u64 { o.entries.len() }
+
+/// Whether there are no properties.
+pub fn Object.is_empty(o: Object) -> bool { o.entries.is_empty() }
+
+/// Returns an empty object value.
+pub fn Value.empty_object() -> Value { .Object(Object {}) }
+
+/// Returns a string value.
+pub fn Value.from_str(text: str) -> Value { .Str(text.clone()) }
+
+/// Returns an array of strings.
+pub fn Value.from_strs(items: [str]) -> Value { .Array([Value.Str(item.clone()) for item in items]) }
+
+/// Borrows an object property, or returns `.None` for missing keys and other values.
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    let .Object(o) = v else { return .None }
+    for i in 0..o.entries.len() {
+        if o.entries[i].key == key { return .Some(o.entries[i].value) }
+    }
+    .None
+}
+
+/// Copies an object property.
+pub fn Value.get_cloned(v: Value, key: str) -> Option<Value> {
+    if v.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+/// Borrows the text of a string.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        .Str(text) => .Some(text),
+        _ => .None,
+    }
+}
+
+/// Borrows the items of an array.
+pub fn Value.as_array(v: Value) -> Option<[Value]> {
+    match v {
+        .Array(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrows an object.
+pub fn Value.as_object(v: Value) -> Option<view Object> {
+    match v {
+        .Object(o) => .Some(o),
+        _ => .None,
+    }
+}
+
+/// Returns a boolean.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Returns a number as an `f64`, rounding integers to the nearest float.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .BigInt(digits) => .Some(std.num.parse_f64(digits) ?? std.f64.NAN),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+/// Returns an owned string property, or `.None` when it is missing or not a string.
+pub fn Value.get_str(v: Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) && found is .Str(text) { .Some(text.clone()) } else { .None }
+}
+
+/// Whether the value is `null`.
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// Whether the value is an object.
+pub fn Value.is_object(v: Value) -> bool { v is .Object(_) }
+
+/// Whether the value is an array.
+pub fn Value.is_array(v: Value) -> bool { v is .Array(_) }

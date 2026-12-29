@@ -1,0 +1,446 @@
+/// The derivers behind `@derive(incur.Schema)` and `@derive(incur.Commands)`, and the functions the
+/// code they write calls.
+namespace incur.typed
+
+/// The keys of `@incur.Schema(..)` and `@incur.Commands(..)`.
+pub struct Attrs {
+    /// Fields: a one-character alias for the option, such as `"D"`.
+    pub alias: str = ""
+    /// Fields: the smallest number, string length or item count.
+    pub min: i64 = 0
+    /// Fields: the largest number, string length or item count.
+    pub max: i64 = 0
+    /// Fields: whether a number counts repeated flags, as in `-vvv`.
+    pub count: bool = false
+    /// Fields: whether input converts to a number or boolean first, as `z.coerce` does. Positional
+    /// numbers convert unless this is `false`.
+    pub coerce: bool = false
+    /// Fields: whether help and usage mark the option as deprecated.
+    pub deprecated: bool = false
+    /// Fields and variants: the name in input and output.
+    pub rename: str = ""
+    /// Structs: how field names convert: `camelCase`, `PascalCase`, `kebab-case` or
+    /// `SCREAMING_SNAKE_CASE`.
+    pub rename_all: str = ""
+    /// Structs: whether output leaves out fields that are `.None`.
+    pub omit_none: bool = false
+    /// Command fields: whether the field is a positional argument.
+    pub arg: bool = false
+    /// Command fields: whether the field is an environment variable.
+    pub env: bool = false
+    /// Commands: alternative names, separated by spaces.
+    pub aliases: str = ""
+    /// Commands: whether the command changes or deletes state.
+    pub destructive: bool = false
+    /// Commands: guidance shown after examples.
+    pub hint: str = ""
+}
+
+/// A field's attributes at run time.
+pub struct FieldMeta {
+    pub name: str
+    pub doc: str
+    pub alias: str = ""
+    pub min: Option<i64> = .None
+    pub max: Option<i64> = .None
+    pub count: bool = false
+    pub coerce: bool = false
+    pub deprecated: bool = false
+}
+
+/// A command's attributes at run time.
+pub struct CommandMeta {
+    pub name: str = ""
+    pub doc: str = ""
+    pub aliases: str = ""
+    pub destructive: bool = false
+    pub hint: str = ""
+}
+
+// ── Called by derived code ─────────────────────────────────────────────────────────────────────
+
+/// Returns the schema of an integer type.
+pub fn integer(min: i64, max: i64) -> incur.Type {
+    incur.Type { kind: .Integer(incur.Bounds {}), int_range: .Some(incur.IntRange { min, max }) }
+}
+
+/// Reads a validated integer.
+pub fn int_of(value: incur.Value) -> i64 {
+    match value { .Int(i) => i, .Float(f) => f.to_i64(), _ => 0 }
+}
+
+/// Returns an object schema.
+pub fn object(move fields: Vec<incur.Field>) -> incur.Type { incur.Type.object(fields) }
+
+/// Returns the schema of an enum.
+pub fn one_of(names: Vec<str>) -> incur.Type { incur.Type.one_of(names) }
+
+/// Returns a schema field with its attributes and default applied.
+pub fn field(meta: FieldMeta, move ty: incur.Type, move default: Option<incur.Value>) -> incur.Field {
+    if !meta.doc.is_empty() { ty.description = .Some(meta.doc.clone()) }
+    if default.is_some() { ty.default = default }
+    ty.deprecated = meta.deprecated
+    if meta.count {
+        if ty.kind is .Integer(bounds) { ty.kind = .Number(bounds) }
+        ty.count = true
+        if ty.default.is_none() { ty.default = .Some(.Int(0)) }
+    }
+    if meta.coerce { ty.coerce = true }
+    if meta.min.is_some() || meta.max.is_some() {
+        ty = ty.with_bounds(incur.Bounds {
+            min: if meta.min is .Some(n) { .Some(n.to_f64()) } else { .None },
+            max: if meta.max is .Some(n) { .Some(n.to_f64()) } else { .None },
+        })
+    }
+    incur.Field { name: meta.name.clone(), ty, alias: if meta.alias.is_empty() { .None } else { .Some(meta.alias.clone()) } }
+}
+
+/// Returns a field default as JSON. `.None` is the same as no default.
+pub fn default_of(move value: incur.Value) -> Option<incur.Value> { if value is .Null { .None } else { .Some(value) } }
+
+/// Returns no default.
+pub fn no_default() -> Option<incur.Value> { .None }
+
+/// Returns a bound.
+pub fn bound(n: i64) -> Option<i64> { .Some(n) }
+
+/// Returns no bound.
+pub fn unbounded() -> Option<i64> { .None }
+
+/// Returns an object as a value.
+pub fn finish(out: incur.Object) -> incur.Value { .Object(out.clone()) }
+
+/// Returns a member of an object, or `.Null`.
+pub fn member(value: incur.Value, name: str) -> incur.Value { value.get_cloned(name) ?? incur.Value.Null }
+
+/// Adds a member to output, leaving out `.Null` when asked to.
+pub fn put(mut out: incur.Object, name: str, move value: incur.Value, omit_none: bool) {
+    if !(omit_none && value is .Null) { out.put(name, value) }
+}
+
+/// Whether a value is the enum variant with a name.
+pub fn chosen(value: incur.Value, name: str) -> bool { value is .Str(s) && s == name }
+
+/// Sets the root command of a CLI declared as a struct.
+pub fn set_root(mut cli: incur.Cli, move args: Vec<incur.Field>, move options: Vec<incur.Field>, move env: Vec<incur.Field>, meta: CommandMeta) {
+    if cli.options.description.is_none() && !meta.doc.is_empty() { cli.options.description = .Some(meta.doc.clone()) }
+    if cli.options.aliases.is_empty() { cli.options.aliases = std.text.split_whitespace(meta.aliases) }
+    cli.options.root = .Some(incur.Command {
+        args: some_object(args),
+        options: some_object(options),
+        env: some_object(env),
+        destructive: meta.destructive,
+        hint: some_text(meta.hint),
+    })
+}
+
+priv fn some_object(move fields: Vec<incur.Field>) -> Option<incur.Type> { if fields.is_empty() { .None } else { .Some(incur.Type.object(fields)) } }
+
+priv fn some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// Returns the CLI that a variant's payload declares its commands on.
+pub fn child(meta: CommandMeta) -> incur.Cli {
+    incur.Cli.new(meta.name, incur.Options {
+        aliases: std.text.split_whitespace(meta.aliases),
+        description: some_text(meta.doc),
+        sync: .None,
+        update: .None,
+    })
+}
+
+/// Mounts a variant's commands. A variant without a payload declared none and becomes a command.
+pub fn mount(mut cli: incur.Cli, move sub: incur.Cli, meta: CommandMeta) {
+    if sub.commands.is_empty() {
+        let root = if sub.options.root is .Some(root) { root.clone() } else { incur.Command {} }
+        if meta.destructive { root.destructive = true }
+        if !meta.hint.is_empty() { root.hint = .Some(meta.hint.clone()) }
+        sub.options.root = .Some(root)
+    }
+    cli.group(sub)
+}
+
+/// Whether a command path starts with a name.
+pub fn enters(path: str, name: str) -> bool { path == name || path.starts_with("${name} ") }
+
+/// Returns a command path below its first name.
+pub fn rest(path: str) -> str {
+    let end = path.find(" ") ?? path.len()
+    if end < path.len() { path[end + 1..].clone() } else { "" }
+}
+
+// ── Derivers ───────────────────────────────────────────────────────────────────────────────────
+
+/// Where a command field's value comes from.
+@derive(Copy, Eq)
+priv enum Part { Args, Options, Env }
+
+/// Returns a field or variant name in the case `rule` names.
+priv fn rename(name: str, rule: str) -> str fails { std.meta.Refused } {
+    let out = ""
+    let upper = rule == "PascalCase"
+    match rule {
+        "" => return name.clone(),
+        "camelCase" | "PascalCase" => for i in 0..name.len() {
+            if name.byte(i) == '_' { upper = true } else {
+                let letter = name[i..i + 1].clone()
+                out.push(if upper { std.text.ascii_upper_str(letter) } else { letter })
+                upper = false
+            }
+        },
+        "kebab-case" => return name.replace("_", "-"),
+        "SCREAMING_SNAKE_CASE" => return std.text.ascii_upper_str(name),
+        _ => fail std.meta.Refused { field: name.clone(), reason: "unknown `rename_all` '${rule}'; expected camelCase, PascalCase, kebab-case or SCREAMING_SNAKE_CASE" },
+    }
+    out
+}
+
+/// Returns a variant's command name: `ListAll` becomes `list-all`.
+priv fn command_name(v: std.meta.Variant) -> str fails { std.meta.Refused } {
+    let given = std.meta.attr_str(v.attrs, "rename", "")?
+    if !given.is_empty() { return given }
+    let out = ""
+    for i in 0..v.name.len() {
+        if i > 0 && std.text.is_ascii_upper(v.name.byte(i)) { out.push("-") }
+        let letter = v.name[i..i + 1].clone()
+        out.push(std.text.ascii_lower_str(letter))
+    }
+    out
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// Refuses keys that have no effect where they are written.
+priv fn check_keys(attrs: Vec<std.meta.AttrArg>, owner: str, allowed: [str]) fails { std.meta.Refused } {
+    for a in attrs {
+        let known = for key in allowed { if key == a.key { break true } } else { false }
+        if !known { fail refuse(owner, "`${a.key}` has no effect here; expected ${std.text.join(allowed.to_vec(), ", ")}") }
+    }
+}
+
+priv fn int_attr(mut b: std.meta.Builder, f: std.meta.Field, key: str) -> std.meta.Expr fails { std.meta.Refused } {
+    if !std.meta.has_attr(f.attrs, key)? { return quote { incur.typed.unbounded() } }
+    let n = std.meta.attr_int(f.attrs, key, 0)?
+    let bound = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .I64 { value: n } })
+    quote { incur.typed.bound($bound) }
+}
+
+/// Writes one schema field. `sample` holds the target's defaults.
+priv fn field_expr(mut b: std.meta.Builder, schema: std.meta.Def, f: std.meta.Field, name: str, positional: bool, sample: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let alias = std.meta.attr_str(f.attrs, "alias", "")?
+    if alias.len() > 1 || (alias.len() == 1 && !std.text.is_ascii_alnum(alias.byte(0))) {
+        fail refuse(f.name, "`alias` must be one ASCII letter or digit, such as \"D\"")
+    }
+    let (min, max) = (int_attr(mut b, f, "min")?, int_attr(mut b, f, "max")?)
+    let (count, deprecated, doc) = (std.meta.attr_bool(f.attrs, "count")?, std.meta.attr_bool(f.attrs, "deprecated")?, f.doc.trim())
+    // The command line passes positional numbers as strings.
+    let number = b.types[f.ty.id] is std.meta.TyNode.Scalar { .. }
+    let coerce = if std.meta.has_attr(f.attrs, "coerce")? { std.meta.attr_bool(f.attrs, "coerce")? } else { positional && number }
+    let ty = std.meta.trait_call_typed(mut b, schema, "describe", [f.ty], [])
+    let default = if f.default is .Required { quote { incur.typed.no_default() } } else {
+        let read = std.meta.field_expr(mut b, sample, f.name)
+        let encoded = std.meta.trait_call_typed(mut b, schema, "encode", [f.ty], [std.meta.read_arg(read)])
+        quote { incur.typed.default_of($encoded) }
+    }
+    quote {
+        incur.typed.field(incur.typed.FieldMeta {
+            name: $name, doc: $doc, alias: $alias, min: $min, max: $max, count: $count, coerce: $coerce, deprecated: $deprecated,
+        }, $ty, $default)
+    }
+}
+
+/// Writes the target with every required field blank and every other field at its default.
+priv fn sample_expr(mut b: std.meta.Builder, schema: std.meta.Def, target: std.meta.Def, fields: Vec<std.meta.Field>) -> std.meta.Expr {
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        if f.default is .Required {
+            let blank = quote { incur.Value.Null }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, schema, "decode", [f.ty], [std.meta.read_arg(blank)]) })
+        }
+    }
+    std.meta.quote_record(mut b, target, inits)
+}
+
+priv fn has_defaults(fields: Vec<std.meta.Field>) -> bool { for f in fields { if !(f.default is .Required) { break true } } else { false } }
+
+/// Binds the sample when a field has a default to read from it.
+priv fn with_sample(mut b: std.meta.Builder, schema: std.meta.Def, target: std.meta.Def, fields: Vec<std.meta.Field>, body: std.meta.Expr) -> std.meta.Expr {
+    if !has_defaults(fields) { return body }
+    let ty = std.meta.named_ty(mut b, target)
+    let sample = sample_expr(mut b, schema, target, fields)
+    std.meta.let_expr(mut b, "sample", ty, sample, body)
+}
+
+/// Returns the named fields of a struct target.
+priv fn named_fields(s: std.meta.Schema, owner: str) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let fields = s.fields()
+    if fields.len() > 0 && std.meta.is_positional(fields.view_of()) { fail refuse(owner, "a tuple struct has no field names") }
+    fields
+}
+
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: std.meta.OverflowMode.Default, body } }
+
+/// Writes `incur.Schema` for a struct or an enum of plain names.
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let input = std.meta.param(mut b, 0)
+        let target = s.target
+        let schema = s.trait_def
+        let header = std.meta.def_attrs(s, s.target)
+        match info.shape {
+            .Struct { .. } => {
+                check_keys(header, info.name, ["rename_all", "omit_none"])?
+                let rule = std.meta.attr_str(header, "rename_all", "")?
+                let omit = std.meta.attr_bool(header, "omit_none")?
+                let fields = named_fields(s, info.name)?
+                let sample = std.meta.local(mut b, "sample")
+                let described: Vec<std.meta.Expr> = []
+                let inits: Vec<std.meta.FieldInit> = []
+                let puts: Vec<std.meta.Expr> = []
+                let out = std.meta.local(mut b, "out")
+                for f in fields {
+                    check_keys(f.attrs, f.name, ["alias", "min", "max", "count", "coerce", "deprecated", "rename"])?
+                    let given = std.meta.attr_str(f.attrs, "rename", "")?
+                    let name = if given.is_empty() { rename(f.name, rule)? } else { given }
+                    described.push(field_expr(mut b, schema, f, name, false, sample)?)
+                    let read = quote { incur.typed.member($input, $name) }
+                    inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, schema, "decode", [f.ty], [std.meta.read_arg(read)]) })
+                    let own = std.meta.field_expr(mut b, input, f.name)
+                    let encoded = std.meta.trait_call_typed(mut b, schema, "encode", [f.ty], [std.meta.read_arg(own)])
+                    puts.push(quote { incur.typed.put(mut $out, $name, $encoded, $omit) })
+                }
+                let list = quote { incur.typed.object([..$described]) }
+                let describe = with_sample(mut b, schema, target, fields, list)
+                let decode = std.meta.quote_record(mut b, target, inits)
+                let done = quote { incur.typed.finish($out) }
+                let filled = std.meta.block_tail(mut b, puts, done)
+                let object_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "incur.Object")?)
+                let empty = quote { incur.Object.new() }
+                let encode = std.meta.let_expr(mut b, "out", object_ty, empty, filled)
+                std.meta.emit(b, [impl_fn("describe", describe), impl_fn("decode", decode), impl_fn("encode", encode)])
+            },
+            .Enum { variants, .. } => {
+                check_keys(header, info.name, [])?
+                if variants.is_empty() { fail refuse("", "an enum without variants has no value to read") }
+                let names: Vec<std.meta.Expr> = []
+                let last = variants[variants.len() - 1].name.clone()
+                let decode = quote { $target.$last {} }
+                let encode = quote { incur.Value.Null }
+                for i in 0..variants.len() {
+                    let v = variants[variants.len() - 1 - i]
+                    if !v.fields.is_empty() { fail refuse(v.name, "a variant with fields has no JSON form; use a struct or `incur.Value`") }
+                    check_keys(v.attrs, v.name, ["rename"])?
+                    let (name, variant) = (command_name(v)?, v.name.clone())
+                    names.push(quote { $name })
+                    decode = quote { if incur.typed.chosen($input, $name) { $target.$variant {} } else { $decode } }
+                    encode = quote { if $input is $target.$variant { incur.Value.from_str($name) } else { $encode } }
+                }
+                names.reverse()
+                let describe = quote { incur.typed.one_of([..$names]) }
+                std.meta.emit(b, [impl_fn("describe", describe), impl_fn("decode", decode), impl_fn("encode", encode)])
+            },
+            _ => fail refuse("", "only structs and enums derive `incur.Schema`"),
+        }
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// The keys of a command's own attributes.
+priv const COMMAND_KEYS: [str; 4] = ["rename", "aliases", "destructive", "hint"]
+
+/// Writes a command's attributes.
+priv fn meta_expr(mut b: std.meta.Builder, name: str, doc: str, attrs: Vec<std.meta.AttrArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (aliases, hint) = (std.meta.attr_str(attrs, "aliases", "")?, std.meta.attr_str(attrs, "hint", "")?)
+    let (destructive, text) = (std.meta.attr_bool(attrs, "destructive")?, doc.trim())
+    quote { incur.typed.CommandMeta { name: $name, doc: $text, aliases: $aliases, destructive: $destructive, hint: $hint } }
+}
+
+/// Writes `incur.Commands` for a command struct or an enum of commands.
+@budget(max_steps: 4000000)
+pub fn derive_commands(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let schema = std.meta.declared_use(s, "incur.Schema")?
+        let target = s.target
+        let commands = s.trait_def
+        let header = std.meta.def_attrs(s, s.target)
+        let (cli, path) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+        let c = cli
+        match info.shape {
+            .Struct { .. } => {
+                check_keys(header, info.name, ["rename_all", "aliases", "destructive", "hint"])?
+                let rule = std.meta.attr_str(header, "rename_all", "camelCase")?
+                let fields = named_fields(s, info.name)?
+                let sample = std.meta.local(mut b, "sample")
+                let (args, options, env): (Vec<std.meta.Expr>, Vec<std.meta.Expr>, Vec<std.meta.Expr>) = ([], [], [])
+                let inits: Vec<std.meta.FieldInit> = []
+                for f in fields {
+                    check_keys(f.attrs, f.name, ["alias", "min", "max", "count", "coerce", "deprecated", "rename", "arg", "env"])?
+                    let part = part_of(f)?
+                    let given = std.meta.attr_str(f.attrs, "rename", "")?
+                    let name = if !given.is_empty() { given } else { rename(f.name, if part == .Env { "SCREAMING_SNAKE_CASE" } else { rule })? }
+                    let described = field_expr(mut b, schema, f, name, part == .Args, sample)?
+                    match part { .Args => args.push(described), .Options => options.push(described), .Env => env.push(described) }
+                    let read = match part {
+                        .Args => quote { incur.typed.member($c.args, $name) },
+                        .Options => quote { incur.typed.member($c.options, $name) },
+                        .Env => quote { incur.typed.member($c.env, $name) },
+                    }
+                    inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, schema, "decode", [f.ty], [std.meta.read_arg(read)]) })
+                }
+                let meta = meta_expr(mut b, "", info.doc, header)?
+                let set = quote { incur.typed.set_root(mut $cli, [..$args], [..$options], [..$env], $meta) }
+                let declare = with_sample(mut b, schema, target, fields, set)
+                std.meta.emit(b, [impl_fn("declare", declare), impl_fn("read", std.meta.quote_record(mut b, target, inits))])
+            },
+            .Enum { variants, .. } => {
+                check_keys(header, info.name, [])?
+                if variants.is_empty() { fail refuse("", "an enum without variants declares no command") }
+                let mounts: Vec<std.meta.Expr> = []
+                let read = quote { () }
+                for i in 0..variants.len() {
+                    let v = variants[variants.len() - 1 - i]
+                    if v.fields.len() > 1 || (v.fields.len() == 1 && !v.positional) {
+                        fail refuse(v.name, "a command variant holds nothing or one declared type, such as `Install(Install)`")
+                    }
+                    check_keys(v.attrs, v.name, COMMAND_KEYS)?
+                    let (name, variant) = (command_name(v)?, v.name.clone())
+                    let meta = meta_expr(mut b, name, v.doc, v.attrs)?
+                    let built = quote { $target.$variant {} }
+                    if v.fields.is_empty() {
+                        mounts.push(quote { incur.typed.mount(mut $cli, incur.typed.child($meta), $meta) })
+                    } else {
+                        let ty = v.fields[0].ty
+                        let sub = std.meta.local(mut b, "sub")
+                        let declare = std.meta.trait_call_typed(mut b, commands, "declare", [ty], [std.meta.inout_arg(sub)])
+                        let mount = quote { { $declare; incur.typed.mount(mut $cli, $sub, $meta) } }
+                        let sub_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "incur.Cli")?)
+                        let made = quote { incur.typed.child($meta) }
+                        mounts.push(std.meta.let_expr(mut b, "sub", sub_ty, made, mount))
+                        let below = quote { incur.typed.rest($path) }
+                        let payload = std.meta.trait_call_typed(mut b, commands, "read", [ty], [std.meta.read_arg(c), std.meta.read_arg(below)])
+                        built = std.meta.positional_variant(mut b, target, variant, [std.meta.FieldInit { name: "0", value: payload }])
+                    }
+                    // The router only runs declared commands, so the last one needs no check.
+                    read = if i == 0 { built } else { quote { if incur.typed.enters($path, $name) { $built } else { $read } } }
+                }
+                mounts.reverse()
+                std.meta.emit(b, [impl_fn("declare", std.meta.block_stmts(mut b, mounts)), impl_fn("read", read)])
+            },
+            _ => fail refuse("", "only structs and enums derive `incur.Commands`"),
+        }
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Returns the input a command field belongs to.
+priv fn part_of(f: std.meta.Field) -> Part fails { std.meta.Refused } {
+    let (arg, env) = (std.meta.attr_bool(f.attrs, "arg")?, std.meta.attr_bool(f.attrs, "env")?)
+    if arg && env { fail refuse(f.name, "a field cannot be both `arg` and `env`") }
+    if arg { .Args } else if env { .Env } else { .Options }
+}

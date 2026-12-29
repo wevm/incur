@@ -1,0 +1,210 @@
+/// A port of the TypeScript example `examples/npm/cli.ts`: `blood run examples.npm.main -- ARGS`.
+namespace examples.npm
+
+@derive(incur.Commands)
+pub struct Install {
+    /// Package name to install
+    @incur.Commands(arg: true) pub package: Option<str>
+    /// Save as dev dependency
+    @incur.Commands(alias: "D") pub save_dev: Option<bool>
+    /// Save exact version
+    @incur.Commands(alias: "E") pub save_exact: Option<bool>
+    /// Install globally
+    @incur.Commands(alias: "g") pub global: Option<bool>
+}
+
+@derive(incur.Schema)
+pub struct Installed {
+    /// Number of packages added
+    pub added: f64
+    /// Number of packages removed
+    pub removed: f64
+    /// Number of packages changed
+    pub changed: f64
+    /// Total packages in node_modules
+    pub packages: f64
+}
+
+@derive(incur.Commands)
+pub struct Info {
+    /// Package name
+    @incur.Commands(arg: true) pub package: str
+}
+
+@derive(incur.Schema)
+pub struct Details {
+    pub name: str
+    /// Latest version
+    pub version: str
+    pub description: str
+    pub license: str
+    pub homepage: str
+}
+
+@derive(incur.Commands)
+pub struct Init {
+    /// Skip prompts and use defaults
+    @incur.Commands(alias: "y") pub yes: Option<bool>
+    /// Package scope
+    pub scope: Option<str>
+}
+
+@derive(incur.Schema)
+pub struct Created {
+    /// Path to created package.json
+    pub created: str
+}
+
+@derive(incur.Schema)
+pub enum Access { Public, Restricted }
+
+@derive(incur.Commands)
+pub struct Publish {
+    /// Authentication token
+    @incur.Commands(env: true) pub npm_token: Option<str>
+    /// Registry URL
+    @incur.Commands(env: true) pub npm_registry: str = "https://registry.npmjs.org"
+    /// Distribution tag
+    pub tag: str = "latest"
+    /// Package access level
+    pub access: Access = Access.Public
+    /// Report what would be published
+    pub dry_run: Option<bool>
+    /// One-time password for 2FA
+    pub otp: Option<str>
+}
+
+@derive(incur.Schema)
+pub struct Published { pub name: str, pub version: str, pub tag: str }
+
+@derive(incur.Commands)
+pub struct Run {
+    /// Script name to run
+    @incur.Commands(arg: true) pub script: str
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "camelCase")
+pub struct Ran { pub script: str, pub exit_code: f64 }
+
+@derive(incur.Commands)
+pub struct Uninstall {
+    /// Package name to remove
+    @incur.Commands(arg: true) pub package: str
+    /// Remove global package
+    @incur.Commands(alias: "g") pub global: Option<bool>
+}
+
+@derive(incur.Schema)
+pub struct Removed {
+    pub removed: f64
+    /// Remaining packages
+    pub packages: f64
+}
+
+@derive(incur.Commands)
+pub struct Outdated {
+    /// Check global packages
+    @incur.Commands(alias: "g") pub global: Option<bool>
+    /// Show extended information
+    @incur.Commands(alias: "l") pub long: Option<bool>
+}
+
+@derive(incur.Schema)
+pub struct Stale { pub name: str, pub current: str, pub wanted: str, pub latest: str }
+
+@derive(incur.Schema)
+pub struct StaleList { pub packages: Vec<Stale> }
+
+@derive(incur.Commands)
+pub enum Npm {
+    /// Install a package
+    Install(Install)
+    /// View registry info for a package
+    Info(Info)
+    /// Create a package.json file
+    Init(Init)
+    /// Publish a package to the registry
+    Publish(Publish)
+    /// Run a script defined in package.json
+    Run(Run)
+    /// Remove a package
+    Uninstall(Uninstall)
+    /// Check for outdated packages
+    Outdated(Outdated)
+}
+
+pub fn main() -> u8 needs { incur.Host } fails { std.NotFound } {
+    let cli = incur.Cli.new("npm", incur.Options {
+        version: .Some("10.9.2"),
+        description: .Some("The package manager for JavaScript."),
+        sync: .Some(incur.Sync { suggestions: ["install react as a dependency", "check for outdated packages", "audit my repo"] }),
+    })
+    incur.Commands.declare<Npm>(mut cli)
+    describe(mut cli)?
+    cli.serve({ mut c => run(c, incur.Commands.read(c, c.route)) })
+}
+
+/// Adds what the types do not state: output schemas and examples.
+priv fn describe(mut cli: incur.Cli) fails { std.NotFound } {
+    cli.configure("install", { mut command =>
+        command.output = .Some(incur.schema_of<Installed>())
+        command.examples = [
+            incur.Example.new("express", "Install a package"),
+            incur.Example.new("vitest --saveDev true", "Install as dev dependency"),
+            incur.Example.new("tsx --global true", "Install globally"),
+        ]
+    })?
+    cli.configure("info", { mut command =>
+        command.output = .Some(incur.schema_of<Details>())
+        command.examples = [incur.Example.new("express", "View info for express")]
+    })?
+    cli.configure("init", { mut command =>
+        command.output = .Some(incur.schema_of<Created>())
+        command.examples = [incur.Example.new("--yes true", "Create with defaults")]
+    })?
+    cli.configure("publish", { mut command =>
+        command.output = .Some(incur.schema_of<Published>())
+        command.examples = [
+            incur.Example.new("", "Publish with latest tag"),
+            incur.Example.new("--tag beta", "Publish as beta"),
+            incur.Example.new("--dryRun true", "Dry run"),
+        ]
+    })?
+    cli.configure("run", { mut command =>
+        command.output = .Some(incur.schema_of<Ran>())
+        command.examples = [incur.Example.new("test", "Run tests"), incur.Example.new("build", "Run build")]
+    })?
+    cli.configure("uninstall", { mut command =>
+        command.output = .Some(incur.schema_of<Removed>())
+        command.examples = [incur.Example.new("express", "Remove a package")]
+    })?
+    cli.configure("outdated", { mut command =>
+        command.output = .Some(incur.schema_of<StaleList>())
+        command.examples = [incur.Example.new("", "Check for outdated packages"), incur.Example.new("--global true", "Check global packages")]
+    })?
+}
+
+priv fn run(c: incur.Context, command: Npm) -> incur.Outcome {
+    match command {
+        .Install(install) => {
+            let everything = (install.package ?? "").is_empty()
+            c.ok(Installed { added: if everything { 120.0 } else { 1.0 }, removed: 0.0, changed: 0.0, packages: if everything { 450.0 } else { 451.0 } })
+        }
+        .Info(info) => c.ok(Details {
+            name: info.package.clone(),
+            version: "4.21.2",
+            description: "Fast, unopinionated, minimalist web framework",
+            license: "MIT",
+            homepage: "https://expressjs.com/",
+        }),
+        .Init(_) => c.ok(Created { created: "./package.json" }),
+        .Publish(publish) => c.ok(Published { name: "my-package", version: "1.0.0", tag: publish.tag.clone() }),
+        .Run(script) => c.ok(Ran { script: script.script.clone(), exit_code: 0.0 }),
+        .Uninstall(_) => c.ok(Removed { removed: 1.0, packages: 449.0 }),
+        .Outdated(_) => c.ok(StaleList { packages: [
+            Stale { name: "express", current: "4.18.0", wanted: "4.21.2", latest: "4.21.2" },
+            Stale { name: "typescript", current: "5.3.0", wanted: "5.7.3", latest: "5.7.3" },
+        ] }),
+    }
+}

@@ -1,0 +1,218 @@
+/// Dynamic shell completions for bash, fish, nushell and zsh.
+namespace incur.completions
+
+/// A supported shell.
+@derive(Copy, Eq)
+pub enum Shell { Bash, Fish, Nushell, Zsh }
+
+/// Returns the shell with a lowercase name.
+pub fn Shell.from_name(name: str) -> Option<Shell> {
+    match name {
+        "bash" => .Some(.Bash),
+        "fish" => .Some(.Fish),
+        "nushell" => .Some(.Nushell),
+        "zsh" => .Some(.Zsh),
+        _ => .None,
+    }
+}
+
+/// A completion candidate.
+pub struct Candidate {
+    /// The completion value.
+    pub value: str
+    /// Description shown beside the value.
+    pub description: Option<str> = .None
+    /// Whether the shell must not append a space, as for command groups.
+    pub no_space: bool = false
+}
+
+/// A command tree node that completions walk.
+pub struct Node {
+    /// Subcommands, or `.None` for a command.
+    pub commands: Option<Vec<Child>> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// Options of the command this node runs.
+    pub options: Option<incur.Type> = .None
+}
+
+/// A named subcommand.
+pub struct Child {
+    /// The name.
+    pub name: str
+    /// The node.
+    pub node: Node
+    /// Whether the name is an alias, which completions do not list.
+    pub alias: bool
+}
+
+/// Generates the shell hook that calls back into the binary at every tab press.
+pub fn register(shell: Shell, name: str) -> str {
+    let id = ""
+    for c in name.chars() {
+        let scalar: u32 = c
+        let valid = scalar < 0x80 && (incur.js.is_alphanumeric(scalar.to_u8()) || scalar == '_')
+        // JavaScript replaces each UTF-16 code unit.
+        id.push(if valid { std.text.from_scalar(scalar) } else if scalar < 0x10000 { "_" } else { "__" })
+    }
+    match shell {
+        .Bash => """
+            _incur_complete_$id() {
+                local IFS=$$'\\013'
+                local _COMPLETE_INDEX=$${COMP_CWORD}
+                local _completions
+                _completions=( $$(
+                    export COMPLETE="bash"
+                    export _COMPLETE_INDEX="$$_COMPLETE_INDEX"
+                    "$name" -- "$${COMP_WORDS[@]}"
+                ) )
+                if [[ $$? != 0 ]]; then
+                    unset COMPREPLY
+                    return
+                fi
+                local _nospace=false
+                COMPREPLY=()
+                for _c in "$${_completions[@]}"; do
+                    if [[ "$$_c" == *$$'\\001' ]]; then
+                        _nospace=true
+                        _c=$${_c%$$'\\001'}
+                    fi
+                    COMPREPLY+=("$$_c")
+                done
+                if [[ $$_nospace == true ]]; then
+                    compopt -o nospace 2>/dev/null
+                fi
+            }
+            complete -o default -o bashdefault -o nosort -F _incur_complete_$id $name 2>/dev/null ||
+                complete -o default -o bashdefault -F _incur_complete_$id $name
+            """,
+        .Fish => """
+            complete --keep-order --exclusive --command $name \\
+                --arguments "(COMPLETE=fish $name -- (commandline --current-process --tokenize --cut-at-cursor) (commandline --current-token))"
+            """,
+        .Nushell => """
+            # External completer for $name
+            # Add to $$env.config.completions.external.completer or use in a dispatch completer.
+            let _incur_complete_$id = {|spans|
+                COMPLETE=nushell $name -- ...$$spans | from json
+            }
+            """,
+        .Zsh => """
+            #compdef $name
+            _incur_complete_$id() {
+                local completions=("$${(@f)$$(
+                    export _COMPLETE_INDEX=$$(( CURRENT - 1 ))
+                    export COMPLETE="zsh"
+                    "$name" -- "$${words[@]}" 2>/dev/null
+                )}")
+                if [[ -n $$completions ]]; then
+                    _describe 'values' completions -S ''
+                fi
+            }
+            compdef _incur_complete_$id $name
+            """,
+    }
+}
+
+/// Returns the option a flag such as `--save-dev` or `-D` names.
+priv fn option_field(token: str, options: incur.Type) -> Option<view incur.Field> {
+    let fields = options.fields()
+    if token.starts_with("--") {
+        for i in 0..fields.len() {
+            if incur.js.to_kebab(fields[i].name) == token[2..] { return .Some(fields[i]) }
+        }
+        return options.field(token[2..])
+    }
+    for i in 0..fields.len() {
+        if fields[i].alias is .Some(alias) && token == "-$alias" { return .Some(fields[i]) }
+    }
+    .None
+}
+
+/// Adds the flags of a schema that match the current word: names first, then aliases.
+priv fn push_flags(mut out: Vec<Candidate>, options: incur.Type, current: str) {
+    let given = out.len()
+    let flags = [("--${incur.js.to_kebab(field.name)}", field.ty.description.clone()) for field in options.fields()]
+    for field in options.fields() {
+        if field.alias is .Some(alias) { flags.push(("-$alias", field.ty.description.clone())) }
+    }
+    for flag in flags {
+        // Options of the command hide global options with the same flag.
+        let hidden = false
+        for i in 0..given { hidden = hidden || out[i].value == flag.0 }
+        if flag.0.starts_with(current) && !hidden { out.push(Candidate { value: flag.0.clone(), description: flag.1.clone() }) }
+    }
+}
+
+/// Adds the values of the option a flag names. Returns whether the option takes a value, so no
+/// other candidates apply.
+priv fn push_values(mut out: Vec<Candidate>, flag: str, options: incur.Type, current: str) -> bool {
+    let .Some(field) = option_field(flag, options) else { return false }
+    if field.ty.kind is .Enum(values) {
+        for value in values {
+            if value.starts_with(current) { out.push(Candidate { value: value.clone() }) }
+        }
+        return true
+    }
+    !field.ty.count && !(field.ty.kind is .Boolean)
+}
+
+/// Follows the words before the cursor to the command or group they name.
+priv fn scope_of(node: Node, words: [str]) -> view Node {
+    if words.is_empty() { return node }
+    let .Some(children) = node.commands else { return node }
+    if !words[0].starts_with("-") {
+        for i in 0..children.len() {
+            if children[i].name == words[0] { return scope_of(children[i].node, words[1..]) }
+        }
+    }
+    scope_of(node, words[1..])
+}
+
+/// Returns the candidates for the word at `index`.
+pub fn complete(root: Node, argv: [str], index: u64, globals: Option<incur.Type>) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let current = if index < argv.len() { argv[index].clone() } else { "" }
+    let scope = scope_of(root, argv[..std.num.min(index, argv.len())])
+    if current.starts_with("-") {
+        if scope.options is .Some(options) { push_flags(mut out, options, current) }
+        if globals is .Some(options) { push_flags(mut out, options, current) }
+        return out
+    }
+    if index > 0 && index <= argv.len() && argv[index - 1].starts_with("-") {
+        let flag = argv[index - 1]
+        if scope.options is .Some(options) && push_values(mut out, flag, options, current) { return out }
+        if globals is .Some(options) && push_values(mut out, flag, options, current) { return out }
+    }
+    if scope.commands is .Some(children) {
+        for child in children {
+            if child.alias || !child.name.starts_with(current) { continue }
+            out.push(Candidate { value: child.name.clone(), description: child.node.description.clone(), no_space: child.node.commands.is_some() })
+        }
+    }
+    out
+}
+
+/// Writes candidates in the form a shell reads.
+pub fn format(shell: Shell, candidates: [Candidate]) -> str {
+    match shell {
+        .Bash => std.text.join([if c.no_space { "${c.value}\u{1}" } else { c.value.clone() } for c in candidates], "\u{b}"),
+        .Zsh => std.text.join([described(c.value.replace(":", "\\:"), ":", c) for c in candidates], "\n"),
+        .Fish => std.text.join([described(c.value, "\t", c) for c in candidates], "\n"),
+        .Nushell => {
+            let records: Vec<incur.Value> = []
+            for c in candidates {
+                let record = incur.Object.new()
+                record.put_str("value", c.value)
+                record.put_str_if_some("description", incur.non_empty(c.description))
+                records.push(.Object(record))
+            }
+            incur.json.stringify(.Array(records))
+        }
+    }
+}
+
+/// Adds a candidate's description after its value.
+priv fn described(value: str, separator: str, candidate: Candidate) -> str {
+    if incur.non_empty(candidate.description) is .Some(text) { "$value$separator$text" } else { value.clone() }
+}

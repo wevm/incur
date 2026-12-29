@@ -1,0 +1,138 @@
+/// What a CLI offers MCP clients besides its commands: resources, prompts, completion and apps.
+namespace incur.mcp
+
+/// How clients discover tools.
+@derive(Copy, Eq)
+pub enum Discovery {
+    /// Four discovery tools let clients search, inspect and call tools without loading every
+    /// schema up front.
+    Progressive
+    /// Every tool is listed with its schema.
+    Direct
+}
+
+/// Which commands become tools, and how clients discover them.
+pub struct Filter {
+    /// How clients discover tools.
+    pub discovery: Discovery = Discovery.Progressive
+    /// Tool name patterns to expose, where `*` matches any characters. Empty exposes every tool.
+    pub include: Vec<str> = []
+    /// Tool name patterns to hide. Excludes win over includes.
+    pub exclude: Vec<str> = []
+}
+
+/// Who may share a cached result.
+@derive(Copy, Eq)
+pub enum CacheScope { Private, Public }
+
+/// How long MCP 2026-07-28 clients may cache a result, and who may share it.
+@derive(Copy)
+pub struct CacheHint {
+    /// Milliseconds a result stays fresh.
+    pub ttl_ms: f64 = 0.0
+    /// Who may share it.
+    pub cache_scope: CacheScope = CacheScope.Private
+}
+
+/// A completer for one prompt argument or template variable.
+pub struct Completion {
+    /// The argument or variable name.
+    pub name: str
+    /// Suggests values from the partial value and the values already chosen, an object of
+    /// strings. Clients receive the first 100.
+    pub complete: fn(str, incur.Value) -> Vec<str>
+}
+
+/// A resource at a fixed URI.
+pub struct Resource {
+    /// The URI clients read, matched exactly.
+    pub uri: str
+    /// Programmatic name.
+    pub name: str
+    /// Reads the contents: a string, one contents object as MCP spells it (with `text` or base64
+    /// `blob`), or an array of them. `uri` defaults to the URI read and `mimeType` to the
+    /// resource's.
+    pub read: fn() -> incur.Value
+    /// Human-readable title.
+    pub title: Option<str> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// MIME type of the contents.
+    pub mime_type: Option<str> = .None
+    /// Icons clients may show.
+    pub icons: Option<Vec<incur.Icon>> = .None
+}
+
+/// Resources whose URIs match a template such as `docs://{section}/{page}`. Templates support
+/// `{name}` expressions, which match one or more characters other than `/` and `,`.
+pub struct ResourceTemplate {
+    /// The URI template.
+    pub uri_template: str
+    /// Programmatic name.
+    pub name: str
+    /// Reads a matching URI, given the URI and its variables as an object of strings. Returns
+    /// what `Resource.read` returns.
+    pub read: fn(str, incur.Value) -> incur.Value
+    /// Human-readable title.
+    pub title: Option<str> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// MIME type of the contents.
+    pub mime_type: Option<str> = .None
+    /// Icons clients may show.
+    pub icons: Option<Vec<incur.Icon>> = .None
+    /// Completers for template variables.
+    pub complete: Vec<Completion> = []
+}
+
+/// A prompt template clients can list and render.
+pub struct Prompt {
+    /// Programmatic name.
+    pub name: str
+    /// Renders the prompt from its validated arguments: a string becomes one user message, and an
+    /// array holds messages as MCP spells them.
+    pub get: fn(incur.Value) -> incur.Value
+    /// Human-readable title.
+    pub title: Option<str> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// Icons clients may show.
+    pub icons: Option<Vec<incur.Icon>> = .None
+    /// The arguments, which clients send as strings. Without a schema, `get` receives the raw
+    /// arguments object.
+    pub args: Option<incur.Type> = .None
+    /// Completers for arguments.
+    pub complete: Vec<Completion> = []
+}
+
+/// External origins an MCP App may reach, as hosts map them to Content Security Policy
+/// directives.
+pub struct AppCsp {
+    /// Origins for fetch, XHR and WebSocket connections (`connect-src`).
+    pub connect_domains: Option<Vec<str>> = .None
+    /// Origins for scripts, styles, images, fonts and media.
+    pub resource_domains: Option<Vec<str>> = .None
+    /// Origins for nested iframes (`frame-src`).
+    pub frame_domains: Option<Vec<str>> = .None
+    /// Allowed document base URIs (`base-uri`).
+    pub base_uri_domains: Option<Vec<str>> = .None
+}
+
+/// An MCP App: an HTML view hosts render for the tools that link to it with `Tool.app`. It is
+/// listed and read as a resource after the others.
+pub struct App {
+    /// The `ui://` URI hosts read the view from.
+    pub uri: str
+    /// Programmatic name, which tools link to.
+    pub name: str
+    /// The HTML document.
+    pub html: str
+    /// Human-readable title.
+    pub title: Option<str> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// External origins the view may reach. Hosts block every other origin.
+    pub csp: Option<AppCsp> = .None
+    /// Whether the host draws a border and background around the view. Hosts decide without one.
+    pub prefers_border: Option<bool> = .None
+}

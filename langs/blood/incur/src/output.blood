@@ -1,0 +1,218 @@
+/// Writing results, failures and streams in the form each consumer reads.
+namespace incur.cli
+
+/// The state of one invocation.
+priv struct Runner {
+    cli: incur.Cli
+    /// The CLI name, or the alias the program was started as.
+    display_name: str
+    /// The path the program was started as.
+    program: Option<str>
+    /// Measures the duration that output reports.
+    timer: std.time.Timer
+    flags: Flags = Flags {}
+    /// Whether a person reads the output.
+    human: bool
+    /// Suggestions about stale skills and available updates.
+    notice: Option<incur.FormattedCtaBlock> = .None
+    /// The exit code.
+    exit: u8 = 0
+}
+
+/// How a command's results are written.
+priv struct Output {
+    /// The command path.
+    path: str
+    format: incur.Format
+    /// Whether this consumer sees data.
+    render: bool = true
+    /// The command's renderer for people.
+    renderer: Option<fn(incur.Value) -> Option<str>> = .None
+}
+
+/// Writes text to standard output. A reader that went away is no failure of the command.
+pub fn write(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text).view_of()) }
+
+/// Writes text to standard output, adding a missing final newline.
+pub fn write_line(text: str) needs { std.sys.Stdio } { write(if text.ends_with("\n") { text.clone() } else { "$text\n" }) }
+
+/// Writes a line to standard error.
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// The format for output that belongs to no command.
+priv fn flag_format(r: Runner) -> incur.Format { r.flags.format ?? incur.Format.Toon }
+
+/// Reports an error before a command resolves.
+priv fn early_error(mut r: Runner, e: incur.Error) needs { std.sys.Stdio } {
+    write_line(if r.human { e.to_human() } else { incur.formatter.format(e.to_value(), flag_format(r)) })
+    r.exit = 1
+}
+
+/// Text cut to a token window.
+priv struct Window { text: str, truncated: bool = false, next: Option<f64> = .None }
+
+/// Cuts text to the tokens `--token-offset` and `--token-limit` select.
+priv fn cut(text: str, limit: Option<f64>, offset: Option<f64>) -> Window {
+    if limit.is_none() && offset.is_none() { return Window { text: text.clone() } }
+    let total = incur.tokens.estimate(text).to_f64()
+    let start = offset ?? 0.0
+    let end = if limit is .Some(n) { start + n } else { total }
+    if start == 0.0 && end >= total { return Window { text: text.clone() } }
+    let last = if end < total { end } else { total }
+    let first = if start < total { start } else { total }
+    let shown = "${incur.js.number_to_str(first)}–${incur.js.number_to_str(last)} of ${incur.js.number_to_str(total)}"
+    Window {
+        text: "${incur.tokens.slice(text, start, end)}\n[truncated: showing tokens $shown]",
+        truncated: true,
+        next: if last < total { .Some(last) } else { .None },
+    }
+}
+
+priv fn window(r: Runner, text: str) -> Window { cut(text, r.flags.token_limit, r.flags.token_offset) }
+
+priv fn format_body(body: Option<incur.Value>, format: incur.Format) -> str {
+    if body is .Some(value) { incur.formatter.format(value, format) } else { "" }
+}
+
+/// Appends suggestions to a block, keeping its description.
+priv fn merge(block: Option<incur.FormattedCtaBlock>, extra: Option<incur.FormattedCtaBlock>) -> Option<incur.FormattedCtaBlock> {
+    let .Some(first) = block else { return extra.clone() }
+    let .Some(second) = extra else { return block.clone() }
+    let commands = first.commands.clone()
+    commands.append_cloned(second.commands)
+    .Some(incur.FormattedCtaBlock { commands, description: first.description.clone() })
+}
+
+/// The `meta` object of the envelope and of a stream's last record.
+priv fn meta(r: Runner, path: str, cta: Option<incur.FormattedCtaBlock>) -> incur.Object needs { std.sys.Clock } {
+    let out = incur.Object.new()
+    out.put_str("command", path)
+    out.put_str("duration", "${r.timer.elapsed_ms()}ms")
+    if cta is .Some(block) { out.put("cta", block.to_value()) }
+    out
+}
+
+/// Writes data, or with `ok` false an error object.
+priv fn write_result(mut r: Runner, output: Output, ok: bool, move body: Option<incur.Value>, own_cta: Option<incur.FormattedCtaBlock>) needs { std.sys.Clock, std.sys.Stdio } {
+    let cta = merge(own_cta, r.notice)
+    let format = output.format
+    if ok && body is .Some(data) && r.flags.filter is .Some(paths) { body = incur.filter.apply(data, paths) }
+    if r.flags.token_count {
+        write_line("${incur.tokens.estimate(format_body(body, format))}")
+        return
+    }
+    if r.human && !r.flags.full_output {
+        if body is .Some(data) {
+            if !ok {
+                write_line(incur.Error { code: data.get_str("code") ?? "", message: data.get_str("message") ?? "", hint: data.get_str("hint") }.to_human())
+            } else if output.render && !data.is_null() {
+                let rendered: Option<str> = if output.renderer is .Some(render) { render(data).clone() } else { .None }
+                write_line(window(r, if rendered is .Some(text) { text.clone() } else { incur.formatter.format(data, format) }).text)
+            }
+        }
+        if cta is .Some(block) { write_line(block.to_human()) }
+        return
+    }
+    if r.flags.full_output {
+        let envelope = incur.Object.new()
+        envelope.put("ok", .Bool(ok))
+        let key = if ok { "data" } else { "error" }
+        let details = meta(r, output.path, cta)
+        let cut_body = window(r, format_body(body, format))
+        if cut_body.truncated {
+            envelope.put_str(key, cut_body.text)
+            if cut_body.next is .Some(next) { details.put("nextOffset", .Float(next)) }
+        } else if body is .Some(data) {
+            envelope.put(key, data.clone())
+        }
+        envelope.put("meta", .Object(details))
+        write_line(incur.formatter.format(.Object(envelope), format))
+        return
+    }
+    let .Some(block) = cta else {
+        let text = format_body(body, format)
+        if !text.is_empty() { write_line(window(r, text).text) }
+        return
+    }
+    let payload = incur.Object.new()
+    if body is .Some(.Object(data)) { payload = data.clone() } else if body is .Some(data) { payload.put("data", data.clone()) }
+    payload.put("cta", block.to_value())
+    write_line(window(r, incur.formatter.format(.Object(payload), format)).text)
+}
+
+/// Writes a failure and sets the exit code.
+priv fn write_failure(mut r: Runner, output: Output, e: incur.Error) needs { std.sys.Clock, std.sys.Stdio } {
+    let cta = incur.FormattedCtaBlock.from_block(r.display_name, e.cta)
+    write_result(mut r, output, false, .Some(e.to_value()), cta)
+    r.exit = e.exit_code ?? 1
+}
+
+/// Whether chunks of a stream are written as they arrive: JSON lines, and TOON nobody asked for.
+priv fn is_incremental(r: Runner, output: Output) -> bool { output.format == .Jsonl || (r.flags.format.is_none() && output.format == .Toon) }
+
+/// Writes one chunk of a stream as it arrives.
+pub fn write_chunk(live: incur.LiveStream, data: incur.Value) needs { std.sys.Stdio } {
+    if live.format == .Jsonl {
+        let record = incur.Object.new()
+        record.put_str("type", "chunk")
+        record.put("data", data.clone())
+        write_line(incur.json.stringify(.Object(record)))
+    } else if live.render {
+        write_line(cut(incur.formatter.format(data, live.format), live.token_limit, live.token_offset).text)
+    }
+}
+
+/// Writes the chunks of a stream that were not written while the command ran, then its end.
+priv fn write_stream(mut r: Runner, output: Output, chunks: [incur.Chunk], block: Option<incur.CtaBlock>) needs { std.sys.Clock, std.sys.Stdio } {
+    let incremental = is_incremental(r, output)
+    let live = live_stream(r, output)
+    let buffered: Vec<incur.Value> = []
+    for chunk in chunks {
+        match chunk {
+            .Failure(e) => return write_stream_failure(mut r, output, e),
+            .Data(data) => {
+                let value = incur.json.normalize(data.clone())
+                if incremental { write_chunk(live, value) } else { buffered.push(value) }
+            }
+        }
+    }
+    let cta = incur.FormattedCtaBlock.from_block(r.display_name, block)
+    if output.format == .Jsonl {
+        let record = incur.Object.new()
+        record.put_str("type", "done")
+        record.put("ok", .Bool(true))
+        record.put("meta", .Object(meta(r, output.path, cta)))
+        write_line(incur.json.stringify(.Object(record)))
+    } else if incremental {
+        if cta is .Some(shown) { write_line(shown.to_human()) }
+    } else {
+        write_result(mut r, output, true, .Some(.Array(buffered)), cta)
+    }
+}
+
+priv fn live_stream(r: Runner, output: Output) -> incur.LiveStream {
+    incur.LiveStream { format: output.format, render: output.render, token_limit: r.flags.token_limit, token_offset: r.flags.token_offset }
+}
+
+/// Writes the failure that ended a stream and sets the exit code.
+priv fn write_stream_failure(mut r: Runner, output: Output, e: incur.Error) needs { std.sys.Clock, std.sys.Stdio } {
+    let cta = incur.FormattedCtaBlock.from_block(r.display_name, e.cta)
+    if output.format == .Jsonl {
+        let record = incur.Object.new()
+        record.put_str("type", "error")
+        record.put("ok", .Bool(false))
+        record.put("error", e.to_value())
+        if cta is .Some(block) {
+            let details = incur.Object.new()
+            details.put("cta", block.to_value())
+            record.put("meta", .Object(details))
+        }
+        write_line(incur.json.stringify(.Object(record)))
+    } else if is_incremental(r, output) {
+        write_line(e.to_human())
+        if cta is .Some(block) { write_line(block.to_human()) }
+    } else {
+        write_result(mut r, output, false, .Some(e.to_value()), cta)
+    }
+    r.exit = e.exit_code ?? 1
+}

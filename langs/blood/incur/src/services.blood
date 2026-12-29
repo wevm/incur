@@ -1,0 +1,57 @@
+/// The services incur asks its host for, besides the ones `std.sys` defines.
+namespace incur
+
+/// A request could not reach its server. It reports as `fetch failed`, as JavaScript's `fetch` does.
+@derive(Copy, Eq, Show)
+pub struct FetchFailed {}
+
+/// Sends outgoing HTTP requests: hosted APIs, OpenAPI documents, remote MCP servers and registry
+/// lookups. The default layer has no network, so a CLI that needs one provides its own layer.
+pub service Fetch default Fetch.None {
+    fn send(request: incur.http.Request) -> incur.http.Response fails { FetchFailed };
+}
+
+/// Fails every request.
+pub layer Fetch.None: Fetch {
+    fn send(request: incur.http.Request) -> incur.http.Response fails { FetchFailed } { fail FetchFailed {} }
+}
+
+/// What an update check or installer knows about the CLI.
+pub struct UpdateContext {
+    /// The CLI name.
+    pub name: str
+    /// The current version, when known.
+    pub current: Option<str> = .None
+    /// The latest cached version, when known. Checks never receive one.
+    pub latest: Option<str> = .None
+    /// The registry package, when one is configured or inferred.
+    pub package: Option<str> = .None
+}
+
+/// Custom update steps, for CLIs whose `Update` settings enable `custom_check` or
+/// `custom_install`.
+pub service Updater default Updater.None {
+    /// Returns the latest version, or `.None` when unknown.
+    fn check(c: UpdateContext) -> Option<str> fails { Error };
+    /// Installs the latest version.
+    fn install(c: UpdateContext) fails { Error };
+}
+
+/// Knows no version and installs nothing.
+pub layer Updater.None: Updater {
+    fn check(c: UpdateContext) -> Option<str> { .None }
+    fn install(c: UpdateContext) {}
+}
+
+/// Every service `serve` needs. A `main` with `needs { incur.Host }` gets the system layers, no
+/// network and no custom updater.
+pub layer Host = {
+    std.sys.SystemEnv,
+    std.sys.SystemFs,
+    std.sys.SystemStdio,
+    std.sys.Clock.Live,
+    std.sys.SystemProcess,
+    std.sys.Random.Live,
+    Fetch.None,
+    Updater.None
+}

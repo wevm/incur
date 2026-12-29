@@ -1,0 +1,919 @@
+/// The reference CLIs of `langs/_differential/fixtures.ts` that serve or call HTTP and MCP, the
+/// upstream API behind them, and the fake network.
+namespace incur_tests.fixtures
+
+/// The upstream API behind fetch-backed and OpenAPI commands. It routes on the last path segment, so
+/// any prefix reaches the same behavior, and unknown routes echo the request.
+priv fn upstream(request: incur.http.Request) -> incur.http.Response {
+    let url = incur.http.Url.parse(request.url) ?? incur.http.Url { scheme: "http", host: "localhost", path: "/" }
+    let parts = url.path.split("/")
+    let route = parts[parts.len() - 1].clone()
+    match route {
+        "openapi.json" => return incur.http.Response.json(document(MINI_SPEC)),
+        "users" => return incur.http.Response.json(obj([("users", users())])),
+        "text" => return incur.http.Response.text("plain text body"),
+        "fail" => return incur.http.Response.json(obj([("error", obj([("code", text("NOT_FOUND")), ("message", text("No such thing"))]))]), 404),
+        "bad" => return incur.http.Response.json(obj([("message", text("Bad input")), ("error", obj([("code", .Int(7))]))]), 400),
+        "bad-object" => return incur.http.Response.json(obj([("message", obj([("detail", text("Bad input"))]))]), 422),
+        "boom" => return incur.http.Response.text("Internal failure", 500),
+        "down" => return incur.http.Response.json(obj([("status", text("down"))]), 503),
+        "empty" => return incur.http.Response { status: 204 },
+        "stream" => return incur.http.Response.text("{\"n\":1}\n\nnot json\n{\"n\":2}\n{\"n\":3}", 200, .Some("application/x-ndjson")),
+        "sse" => return incur.http.Response.text("data: {\"n\":1}\n\n", 200, .Some("text/event-stream")),
+        _ => {}
+    }
+    let sent = request.body.clone() ?? ""
+    let body = if sent.is_empty() { incur.Value.Null } else { incur.json.parse(sent) ?? incur.Value.Str(sent) }
+    let query = incur.Object.new()
+    for pair in incur.http.SearchParams.parse(url.query).list { query.put_str(pair.0, pair.1) }
+    incur.http.Response.json(obj([
+        ("method", text(request.method)), ("path", text(url.path)), ("query", .Object(query)), ("headers", request.headers.to_value()), ("body", body),
+    ]))
+}
+
+priv fn document(source: str) -> incur.Value { incur.json.parse(source) ?? incur.Value.Null }
+
+/// The network of the fixtures: `hosted.test` reaches the upstream API, `registry.test` is a fake
+/// npm registry, the hosts of remote MCP servers reach other fixtures, and any other host fails.
+pub layer Network: incur.Fetch needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    /// The MCP session of the `web` fixture.
+    let session: std.sync.Shared<std.sync.Mutex<incur.mcp.Session>> = std.sync.Shared.new_mutex<incur.mcp.Session>(incur.mcp.Session {})
+    fn send(request: incur.http.Request) -> incur.http.Response fails { incur.FetchFailed } {
+        let .Some(url) = incur.http.Url.parse(request.url) else { fail incur.FetchFailed {} }
+        match url.host {
+            "hosted.test" => upstream(request),
+            "registry.test" => {
+                let name = incur.http.decode_component(url.path[1..].clone(), false)
+                if name == "missing" { return incur.http.Response.text("Not Found", 404) }
+                let latest = if name == "stale" { "0.1.0" } else { "2.0.0" }
+                incur.http.Response.json(obj([("name", text(name)), ("dist-tags", obj([("latest", text(latest))]))]))
+            }
+            "tools.test" => serve_once(tools(), request),
+            "catalog.test" => serve_once(catalog(), request),
+            "app.test" => serve_once(app(), request),
+            "web.test" => {
+                let server = incur.Server.new(web())
+                std.sync.Shared.with_mutex<incur.mcp.Session, ()>(session, |mut kept: incur.mcp.Session| { server.session = kept.clone() })
+                let response = provide { incur.Fetch.None } { server.handle(request, { mut _ => incur.Outcome.none() }) }
+                std.sync.Shared.with_mutex<incur.mcp.Session, ()>(session, |mut kept: incur.mcp.Session| { kept = server.session.clone() })
+                response
+            }
+            "fake.test" => fake_mcp(request),
+            _ => fail incur.FetchFailed {},
+        }
+    }
+}
+
+priv fn serve_once(move cli: incur.Cli, request: incur.http.Request) -> incur.http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None } { server.handle(request, { mut _ => incur.Outcome.none() }) }
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct ToolsEnv {
+    /// Region
+    tools_region: str = "eu"
+}
+
+@derive(incur.Schema)
+priv struct ToolsGlobals {
+    /// Profile
+    profile: str = "dev"
+    /// Verbose output
+    verbose: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv struct SayArgs {
+    /// Text to echo
+    text: str
+}
+
+@derive(incur.Schema)
+priv struct SayOptions {
+    /// Uppercase
+    upper: bool = false
+    /// Repeat count
+    @incur.Schema(min: 1, max: 3) times: i64 = 1
+}
+
+@derive(incur.Schema)
+priv struct Said {
+    /// Echoed text
+    text: str
+}
+
+@derive(incur.Schema)
+priv struct LabelOptions {
+    /// Label
+    label: Option<str> = .None
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct OptionalToken {
+    /// Token
+    tools_token: Option<str> = .None
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct RequiredToken {
+    /// Token
+    tools_token: str
+}
+
+@derive(incur.Schema)
+priv struct ProfileArgs {
+    /// Profile argument
+    profile: str
+}
+
+@derive(incur.Schema)
+priv struct TargetArgs {
+    /// Target
+    target: Option<str> = .None
+}
+
+@derive(incur.Schema)
+priv struct OpsOptions {
+    /// Limit
+    limit: f64 = 2.0
+}
+
+/// Reads a variable middleware set.
+priv fn var(c: incur.Context, name: str) -> incur.Value { read(.Object(c.vars.clone()), name) }
+
+/// Builds a CLI that exercises MCP tool behaviors. `tools` and `catalog` differ only in `mcp`.
+priv fn tool_cli(name: str, move mcp: incur.Mcp) -> incur.Cli {
+    let cli = incur.Cli.new(name, incur.Options {
+        description: .Some("MCP tool behaviors"),
+        mcp: .Some(mcp),
+        config: .Some(incur.Config {}),
+        env: .Some(incur.schema_of<ToolsEnv>()),
+        globals: .Some(incur.schema_of<ToolsGlobals>()),
+        ..bare_options(.Some("2.0.0")),
+    })
+    cli.use_middleware({ mut c => {
+        c.set("trace", .Str("root:${c.command}:${read_text(c.env, "TOOLS_REGION")}"))
+        .None
+    } })
+    cli.command("echo", incur.Command {
+        aliases: ["say"],
+        args: .Some(incur.schema_of<SayArgs>()),
+        options: .Some(incur.schema_of<SayOptions>()),
+        output: .Some(incur.schema_of<Said>()),
+        mcp: .Some(incur.Tool { annotations: .Some(incur.Annotations {
+            title: .Some("Echo"), read_only_hint: .Some(true), destructive_hint: .Some(false), idempotent_hint: .Some(true), open_world_hint: .Some(false),
+        }) }),
+        ..cmd("Echo text back", { c => {
+            let given = read_text(c.args, "text")
+            let shown = if read(c.options, "upper") is .Bool(true) { std.text.upper(given) } else { given }
+            let times = read(c.options, "times").as_f64() ?? 1.0
+            data(obj([("text", .Str(std.text.join([shown.clone() for _ in 0..times.to_u64()], " ")))]))
+        } }),
+    })
+    cli.command("context", incur.Command {
+        options: .Some(incur.schema_of<LabelOptions>()),
+        env: .Some(incur.schema_of<OptionalToken>()),
+        ..cmd("Show globals, env, and vars", { c => data(obj([
+            ("agent", .Bool(c.agent)), ("format", text(c.format.name())), ("globals", c.globals.clone()), ("label", read(c.options, "label")),
+            ("token", read(c.env, "TOOLS_TOKEN")), ("trace", var(c, "trace")),
+        ])) }),
+    })
+    cli.command("named", incur.Command {
+        args: .Some(incur.schema_of<ProfileArgs>()),
+        mcp: .Some(incur.Tool {
+            title: .Some("Named"), icons: .Some([incur.Icon { src: "https://example.com/named.svg", sizes: .Some(["any"]), theme: .Some(.Light) }]),
+        }),
+        ..cmd("Positional named like a global", { c => data(obj([("arg", read(c.args, "profile")), ("global", read(c.globals, "profile"))])) }),
+    })
+    cli.command("deploy", incur.Command {
+        destructive: true,
+        env: .Some(incur.schema_of<RequiredToken>()),
+        ..cmd("Deploy with a required token", { c => data(obj([("deployed", read(c.env, "TOOLS_TOKEN"))])) }),
+    })
+    cli.command("fail", cmd("Fail with details", { c => {
+        let (args, options) = (incur.Object.new(), incur.Object.new())
+        args.put_str("text", "retry")
+        options.put("label", .Bool(true))
+        c.fail(incur.Error {
+            code: "QUOTA",
+            message: "Quota exceeded",
+            hint: .Some("Wait a minute."),
+            retryable: .Some(true),
+            exit_code: .Some(4),
+            cta: .Some(incur.CtaBlock { commands: [
+                incur.Cta { command: "echo", args, description: .Some("Try again") }, incur.Cta { command: "context", options },
+            ] }),
+        })
+    } }))
+    cli.command("plain-fail", cmd("Fail without details", { c => c.error("NOPE", "nope") }))
+    cli.command("throws", cmd("Throw an error", { c => c.fail(incur.Error.new("kaput")) }))
+    cli.command("suggest", cmd("Return data with suggestions", { _ => data(flag("done")).with_cta(cta(["echo next", "tools fail"], .Some("Then:"))) }))
+    cli.command("stream", cmd("Stream chunks", { _ => stream([n(1), text("two")]).with_cta(cta(["echo done"])) }))
+    cli.command("stream-plain", cmd("Stream without suggestions", { _ => stream([n(1)]) }))
+    cli.command("stream-fail", cmd("Stream then fail", { _ => broken(n(1), broke()) }))
+    cli.command("stream-throw", cmd("Stream then throw", { _ => broken(n(1), incur.Error.new("stream threw")) }))
+    cli.command("stream-return-error", cmd("Stream then return an error", { _ => broken(n(1), late()) }))
+    cli.command("scalar", incur.Command { output: .Some(incur.Type.string()), ..cmd("Return a string", { _ => data(text("plain")) }) })
+    cli.command("nothing", cmd("Return nothing", { _ => incur.Outcome.none() }))
+    cli.command("hidden", incur.Command { mcp: .None, ..cmd("Hidden from MCP", { _ => data(flag("hidden")) }) })
+    cli.command("renamed", incur.Command {
+        mcp: .Some(incur.Tool { name: .Some("custom_tool"), description: .Some("A custom tool"), instructions: .Some("Call sparingly.") }),
+        ..cmd("Renamed for MCP", { _ => data(flag("renamed")) }),
+    })
+    cli.command("guarded", incur.Command {
+        middleware: [{ c => if read(c.globals, "verbose") is .Bool(true) { .None } else { .Some(incur.Error { code: "NEEDS_VERBOSE", message: "pass verbose" }) } }],
+        ..cmd("Requires --verbose", { c => data(obj([("trace", var(c, "trace"))])) }),
+    })
+    let root = incur.Command {
+        args: .Some(incur.schema_of<TargetArgs>()),
+        run: .Function({ c => data(obj([("ops", c.args.get_cloned("target") ?? incur.Value.Str("all"))])) }),
+    }
+    let ops = incur.Cli.new("ops", incur.Options { description: .Some("Operations"), root: .Some(root) })
+    ops.use_middleware({ mut c => {
+        let trace = read_text(.Object(c.vars.clone()), "trace")
+        c.set("trace", .Str("$trace>ops"))
+        .None
+    } })
+    ops.command("list", incur.Command {
+        options: .Some(incur.schema_of<OpsOptions>()),
+        ..cmd("List operations", { c => data(obj([("limit", read(c.options, "limit")), ("trace", var(c, "trace"))])) }),
+    })
+    cli.group(ops)
+    let private = incur.Cli.new("private", incur.Options { description: .Some("Hidden group"), mcp: .None })
+    private.command("peek", cmd("Peek", { _ => data(flag("peek")) }))
+    cli.group(private)
+    cli
+}
+
+priv fn broke() -> incur.Error { incur.Error { code: "BROKEN", message: "stream broke", cta: .Some(cta(["stream"])) } }
+
+priv fn late() -> incur.Error { incur.Error { code: "LATE", message: "failed at the end" } }
+
+priv fn direct() -> incur.mcp.Filter { incur.mcp.Filter { discovery: .Direct } }
+
+priv fn tools() -> incur.Cli {
+    tool_cli("tools", incur.Mcp { instructions: .Some("Use echo for testing."), title: .Some("Tool Box"), tools: direct() })
+}
+
+priv fn catalog() -> incur.Cli {
+    tool_cli("catalog", incur.Mcp { tools: incur.mcp.Filter {
+        include: ["echo", "ops*", "stream*", "fail", "context", "named", "deploy"], exclude: ["stream-throw"],
+    } })
+}
+
+@derive(incur.Schema)
+priv struct ItemArgs {
+    /// Item id
+    id: str
+}
+
+@derive(incur.Schema)
+priv struct ParamOptions {
+    /// Limit
+    limit: Option<i64> = .None
+    verbose: bool = false
+    tags: Option<Vec<str>> = .None
+}
+
+/// Exercises MCP tool titles, icons, `x-mcp-header` declarations and cache hints.
+priv fn params() -> incur.Cli {
+    let cli = incur.Cli.new("params", incur.Options {
+        description: .Some("MCP tool metadata"),
+        mcp: .Some(incur.Mcp { cache: .Some(incur.mcp.CacheHint { ttl_ms: 60000.0, cache_scope: .Public }), tools: direct() }),
+        ..bare_options(.Some("1.0.0")),
+    })
+    cli.command("get", incur.Command {
+        args: .Some(incur.schema_of<ItemArgs>()),
+        options: .Some(incur.schema_of<ParamOptions>()),
+        mcp: .Some(incur.Tool {
+            title: .Some("Get item"),
+            icons: .Some([
+                incur.Icon { src: "https://example.com/get.png", mime_type: .Some("image/png"), sizes: .Some(["48x48"]) },
+                incur.Icon { src: "data:image/svg+xml;base64,PHN2Zy8+", theme: .Some(.Dark) },
+            ]),
+            headers: headers([("id", "Item-Id"), ("limit", "Limit"), ("verbose", "Verbose")]),
+        }),
+        ..cmd("Get an item", { c => data(extended([("id", read(c.args, "id"))], c.options)) }),
+    })
+    cli.command("blank", incur.Command { mcp: .Some(incur.Tool { title: .Some("") }), ..cmd("Empty title", { _ => data(flag("ok")) }) })
+    cli
+}
+
+priv fn headers(pairs: [(str, str)]) -> Vec<incur.ParamHeader> { [incur.ParamHeader { input: p.0.clone(), name: p.1.clone() } for p in pairs] }
+
+/// The values that start with a prefix.
+priv fn starting(values: [str], prefix: str) -> Vec<str> { [value.clone() for value in values if value.starts_with(prefix)] }
+
+@derive(incur.Schema)
+priv enum ReviewStyle { Brief, Deep }
+
+@derive(incur.Schema)
+priv struct ReviewArgs {
+    /// Code to review
+    code: str
+    /// Depth
+    style: ReviewStyle = ReviewStyle.Brief
+    focus: Option<str> = .None
+}
+
+/// Exercises MCP resources, resource templates, prompts and completion.
+priv fn kb() -> incur.Cli {
+    let cli = incur.Cli.new("kb", incur.Options {
+        description: .Some("Knowledge base"),
+        mcp: .Some(incur.Mcp { cache: .Some(incur.mcp.CacheHint { ttl_ms: 5000.0 }) }),
+        ..bare_options(.Some("1.0.0")),
+    })
+    cli.resource(incur.mcp.Resource {
+        name: "readme",
+        uri: "kb://readme",
+        title: .Some("Read me"),
+        description: .Some("Start here"),
+        mime_type: .Some("text/markdown"),
+        icons: .Some([incur.Icon { src: "https://example.com/readme.png" }]),
+        read: { => text("# Knowledge base") },
+    })
+    cli.resource(incur.mcp.Resource { name: "logo", uri: "kb://logo", read: { => obj([("blob", text("iVBORw0K")), ("mimeType", text("image/png"))]) } })
+    cli.resource(incur.mcp.Resource {
+        name: "pair",
+        uri: "kb://pair",
+        mime_type: .Some("text/plain"),
+        read: { => .Array([obj([("text", text("one"))]), obj([("uri", text("kb://pair#2")), ("text", text("two")), ("mimeType", text("text/csv"))])]) },
+    })
+    cli.resource_template(incur.mcp.ResourceTemplate {
+        name: "docs",
+        uri_template: "docs://{section}/{page}",
+        title: .Some("Docs"),
+        description: .Some("A docs page"),
+        mime_type: .Some("text/plain"),
+        icons: .Some([incur.Icon { src: "https://example.com/docs.png", mime_type: .Some("image/png") }]),
+        complete: [
+            incur.mcp.Completion { name: "section", complete: { value, _ => starting(["guide", "api"], value) } },
+            incur.mcp.Completion { name: "page", complete: { value, chosen => match read_text(chosen, "section") {
+                "guide" => starting(["intro", "install"], value),
+                "api" => starting(["cli", "mcp"], value),
+                _ => [],
+            } } },
+        ],
+        read: { uri, v => text("${read_text(v, "section")}/${read_text(v, "page")} at $uri") },
+    })
+    cli.resource_template(incur.mcp.ResourceTemplate {
+        name: "numbers",
+        uri_template: "num://{n}.txt",
+        complete: [incur.mcp.Completion { name: "n", complete: { value, _ => ["$value$i" for i in 0u64..150u64] } }],
+        read: { _, v => obj([("text", read(v, "n"))]) },
+    })
+    cli.resource_template(incur.mcp.ResourceTemplate {
+        name: "packages",
+        uri_template: "pkg://{name}-{version}-{os}.zip",
+        read: { _, v => text("${read_text(v, "name")} ${read_text(v, "version")} ${read_text(v, "os")}") },
+    })
+    cli.resource_template(incur.mcp.ResourceTemplate {
+        name: "pairs", uri_template: "kv://{a}{b}", read: { _, v => text("${read_text(v, "a")}|${read_text(v, "b")}") },
+    })
+    cli.prompt(incur.mcp.Prompt {
+        name: "review",
+        title: .Some("Review code"),
+        description: .Some("Review a snippet"),
+        icons: .Some([incur.Icon { src: "https://example.com/review.svg", theme: .Some(.Dark) }]),
+        args: .Some(incur.schema_of<ReviewArgs>()),
+        complete: [incur.mcp.Completion { name: "style", complete: { value, _ => starting(["brief", "deep"], value) } }],
+        get: { args => {
+            let code = obj([("type", text("text")), ("text", text("Review (${read_text(args, "style")}): ${read_text(args, "code")}"))])
+            let focus = args.get_cloned("focus") ?? incur.Value.Str("all")
+            let resource = obj([("uri", text("kb://readme")), ("mimeType", text("text/markdown")), ("text", focus)])
+            .Array([
+                obj([("role", text("user")), ("content", code)]),
+                obj([("role", text("assistant")), ("content", obj([("type", text("resource")), ("resource", resource)]))]),
+            ])
+        } },
+    })
+    cli.prompt(incur.mcp.Prompt { name: "hello", get: { args => text("Hello ${incur.json.stringify(args)}") } })
+    cli.command("ping", cmd("Ping", { _ => data(flag("pong")) }))
+    cli
+}
+
+/// A resource template incur cannot match.
+priv fn kbbad() -> incur.Cli {
+    let cli = incur.Cli.new("kbbad", bare_options(.Some("1.0.0")))
+    cli.resource_template(incur.mcp.ResourceTemplate { name: "bad", uri_template: "x://{+path}", read: { _, _ => text("") } })
+    cli
+}
+
+@derive(incur.Schema)
+priv struct HeaderOptions {
+    a: str
+    n: f64
+    tags: Vec<str>
+    b: Option<str> = .None
+}
+
+/// Builds a CLI whose one command declares an invalid `x-mcp-header`.
+priv fn bad_headers(name: str, declared: [(str, str)]) -> incur.Cli {
+    let cli = incur.Cli.new(name, bare_options(.Some("1.0.0")))
+    cli.command("bad", incur.Command {
+        options: .Some(incur.schema_of<HeaderOptions>()),
+        mcp: .Some(incur.Tool { headers: headers(declared) }),
+        ..cmd("Invalid header", { _ => data(flag("ok")) }),
+    })
+    cli
+}
+
+@derive(incur.Schema)
+priv enum Role { Dev, Ops }
+
+@derive(incur.Schema)
+@incur.Schema(omit_none: true)
+priv struct Profile {
+    /// Your name
+    name: str
+    @incur.Schema(min: 0) age: Option<i64> = .None
+    role: Role = Role.Dev
+    subscribe: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv struct NameForm { name: str }
+
+@derive(incur.Schema)
+priv struct ColorForm { color: str }
+
+@derive(incur.Schema)
+@incur.Schema(omit_none: true)
+priv struct NoteForm { note: Option<str> = .None }
+
+@derive(incur.Schema)
+priv struct TitleForm { name: str, title: str = "Dr" }
+
+@derive(incur.Schema)
+priv struct GoForm { go: bool }
+
+/// Returns an answer as JSON.
+priv fn answered<T: incur.Schema>(answer: incur.Elicited<T>) -> incur.Value {
+    let out: Vec<(str, incur.Value)> = [("action", text(answer.action.name()))]
+    if answer.content is .Some(content) { out.push(("content", incur.Schema.encode(content))) }
+    obj(out.view_of())
+}
+
+priv fn connect(mut c: incur.Context, message: str, url: str) -> incur.Value fails { incur.Error } {
+    obj([("action", text(c.elicit_url(message, url)?.action.name()))])
+}
+
+/// Turns the failure that asks the client for input into an outcome.
+priv fn settle(result: Result<incur.Value, incur.Error>) -> incur.Outcome {
+    match result { .Ok(value) => data(value), .Err(e) => .Failure(e.clone()) }
+}
+
+/// Exercises MCP elicitation through `input_required`.
+priv fn ask() -> incur.Cli {
+    let cli = incur.Cli.new("ask", incur.Options {
+        description: .Some("MCP elicitation"), mcp: .Some(incur.Mcp { tools: direct() }), ..bare_options(.Some("1.0.0")),
+    })
+    cli.command("profile", cmd("Ask for a profile", { mut c => try {
+        let answer = c.elicit<Profile>("Who are you?")?
+        let .Some(profile) = answer.content else { return data(answered(answer)) }
+        data(extended([("greeting", text("Hi ${profile.name}"))], incur.Schema.encode(profile)))
+    } catch { e => .Failure(e) } }))
+    cli.command("pair", cmd("Ask twice", { mut c => try {
+        let first = c.elicit<NameForm>("Name?")?
+        let second = c.elicit<ColorForm>("Color?")?
+        data(obj([("first", answered(first)), ("second", answered(second))]))
+    } catch { e => .Failure(e) } }))
+    cli.command("link", cmd("Send the user to a URL", { mut c => settle(try connect(mut c, "Connect your account", "https://example.com/connect")) }))
+    cli.command("fallback", cmd("Ask by URL when the form fails", { mut c => try { data(answered(c.elicit<NameForm>("Name?")?)) } catch {
+        incur.Error { .. } => settle(try connect(mut c, "Use the website", "https://example.com/name")),
+    } }))
+    cli.command("note", cmd("Ask for optional input", { mut c => try { data(answered(c.elicit<NoteForm>("Any notes?")?)) } catch { e => .Failure(e) } }))
+    cli.command("typed", incur.Command {
+        output: .Some(incur.schema_of<NameForm>()),
+        ..cmd("Ask with an output schema", { mut c => try {
+            let answer = c.elicit<TitleForm>("Name?")?
+            let name = if answer.content is .Some(form) { "${form.title} ${form.name}" } else { answer.action.name() }
+            data(obj([("name", text(name))]))
+        } catch { e => .Failure(e) } }),
+    })
+    cli.command("watch", cmd("Ask while streaming", { mut c => {
+        let start = obj([("step", text("start"))])
+        try { stream([start.clone(), obj([("step", text("answer")), ("answer", answered(c.elicit<GoForm>("Continue?")?))])]) } catch { e => broken(start, e) }
+    } }))
+    cli
+}
+
+/// Exercises MCP Apps: `ui://` views and the tools that link to them.
+priv fn view_cli() -> incur.Cli {
+    let cli = incur.Cli.new("view", incur.Options { mcp: .Some(incur.Mcp { tools: direct() }), ..bare_options(.Some("1.0.0")) })
+    cli.resource(incur.mcp.Resource { name: "notes", uri: "view://notes", read: { => text("Notes") } })
+    cli.app(incur.mcp.App {
+        name: "dashboard",
+        uri: "ui://view/dashboard",
+        title: .Some("Dashboard"),
+        description: .Some("Weather dashboard"),
+        html: "<!doctype html><p>Weather</p>",
+        csp: .Some(incur.mcp.AppCsp {
+            resource_domains: .Some(["https://cdn.example.com"]), connect_domains: .Some(["https://api.example.com", "wss://live.example.com"]),
+        }),
+        prefers_border: .Some(true),
+    })
+    cli.app(incur.mcp.App { name: "plain", uri: "ui://view/plain", html: "<p>Plain</p>" })
+    cli.app(incur.mcp.App {
+        name: "framed",
+        uri: "ui://view/framed",
+        html: "",
+        csp: .Some(incur.mcp.AppCsp { base_uri_domains: .Some(["https://base.example.com"]), frame_domains: .Some([]) }),
+        prefers_border: .Some(false),
+    })
+    cli.app(incur.mcp.App { name: "open", uri: "ui://view/open", html: "<p>Open</p>", csp: .Some(incur.mcp.AppCsp {}) })
+    cli.command("weather", incur.Command {
+        mcp: .Some(incur.Tool { app: .Some("dashboard"), instructions: .Some("Render it") }),
+        ..cmd("Show the weather", { _ => data(obj([("temp", .Int(20))])) }),
+    })
+    cli.command("plain", incur.Command { mcp: .Some(incur.Tool { app: .Some("plain") }), ..cmd("Plain view", { _ => data(flag("ok")) }) })
+    cli.command("other", cmd("No view", { _ => data(flag("ok")) }))
+    cli
+}
+
+/// Mounts a CLI whose command links to its own app. A parent app with the same name wins.
+priv fn viewhost() -> incur.Cli {
+    let cli = incur.Cli.new("viewhost", incur.Options { mcp: .Some(incur.Mcp { tools: direct() }), ..bare_options(.Some("1.0.0")) })
+    cli.app(incur.mcp.App { name: "chart", uri: "ui://viewhost/chart", html: "<p>Host</p>" })
+    let kid = incur.Cli.new("kid", incur.Options { description: .Some("Mounted views") })
+    kid.app(incur.mcp.App { name: "chart", uri: "ui://kid/chart", html: "<p>Kid chart</p>" })
+    kid.app(incur.mcp.App { name: "table", uri: "ui://kid/table", html: "<p>Kid table</p>" })
+    kid.command("chart", incur.Command { mcp: .Some(incur.Tool { app: .Some("chart") }), ..cmd("Chart", { _ => data(obj([])) }) })
+    kid.command("table", incur.Command { mcp: .Some(incur.Tool { app: .Some("table") }), ..cmd("Table", { _ => data(obj([])) }) })
+    cli.group(kid)
+    cli
+}
+
+/// A command that links to an app the CLI never registers.
+priv fn viewmissing() -> incur.Cli {
+    let cli = incur.Cli.new("viewmissing", bare_options(.Some("1.0.0")))
+    cli.app(incur.mcp.App { name: "real", uri: "ui://viewmissing/real", html: "" })
+    cli.command("show", incur.Command { mcp: .Some(incur.Tool { app: .Some("ghost") }), ..cmd("Show", { _ => data(obj([])) }) })
+    cli
+}
+
+/// An app whose URI is not a `ui://` URI.
+priv fn viewscheme() -> incur.Cli {
+    let cli = incur.Cli.new("viewscheme", bare_options(.Some("1.0.0")))
+    cli.app(incur.mcp.App { name: "web", uri: "https://example.com/view", html: "" })
+    cli.command("show", cmd("Show", { _ => data(obj([])) }))
+    cli
+}
+
+@derive(incur.Schema)
+priv struct RegionGlobals {
+    /// Region
+    r#region: str = "us"
+}
+
+@derive(incur.Schema)
+priv struct WebArgs {
+    /// Name
+    name: Option<str> = .None
+}
+
+@derive(incur.Schema)
+priv struct ItemsArgs {
+    /// Item id
+    id: Option<f64> = .None
+}
+
+@derive(incur.Schema)
+priv struct ItemsOptions {
+    /// Limit
+    limit: f64 = 10.0
+    /// Tags
+    tags: Option<Vec<str>> = .None
+    /// Verbose
+    verbose: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv struct CreateOptions {
+    /// Title
+    @incur.Schema(min: 1) title: str
+    /// Draft
+    draft: bool = false
+}
+
+@derive(incur.Schema)
+priv struct Created { title: str, draft: bool }
+
+priv fn web() -> incur.Cli {
+    let root = incur.Command {
+        args: .Some(incur.schema_of<WebArgs>()),
+        run: .Function({ c => data(obj([("root", .Bool(true)), ("name", read(c.args, "name")), ("region", read(c.globals, "region"))])) }),
+    }
+    let cli = incur.Cli.new("web", incur.Options {
+        description: .Some("HTTP serving"),
+        mcp: .Some(incur.Mcp { stateless: false }),
+        globals: .Some(incur.schema_of<RegionGlobals>()),
+        root: .Some(root),
+        ..bare_options(.Some("3.0.0")),
+    })
+    cli.command("items", incur.Command {
+        args: .Some(incur.schema_of<ItemsArgs>()),
+        options: .Some(incur.schema_of<ItemsOptions>()),
+        ..cmd("List items", { c => data(extended([("id", read(c.args, "id"))], extended_with(c.options, "region", read(c.globals, "region")))) }),
+    })
+    cli.command("create", incur.Command {
+        options: .Some(incur.schema_of<CreateOptions>()), output: .Some(incur.schema_of<Created>()), ..cmd("Create an item", { c => data(c.options) }),
+    })
+    cli.command("request", cmd("Inspect the HTTP request", { c => {
+        let .Some(request) = c.request else { return data(obj([("agent", .Null), ("method", .Null), ("url", .Null)])) }
+        data(obj([("agent", header(request, "x-agent")), ("method", text(request.method)), ("url", text(request.url))]))
+    } }))
+    cli.command("stream", cmd("Stream chunks", { _ => stream([n(1), n(2)]).with_cta(cta(["items"])) }))
+    cli.command("stream-plain", cmd("Stream without suggestions", { _ => stream([text("only")]) }))
+    cli.command("stream-fail", cmd("Stream then fail", { _ => .Stream { chunks: [.Data(n(1)), .Failure(broke()), .Data(n(2))], cta: .None } }))
+    cli.command("stream-throw", cmd("Stream then throw", { _ => broken(n(1), incur.Error.new("stream threw")) }))
+    cli.command("stream-return-error", cmd("Stream then return an error", { _ => broken(n(1), late()) }))
+    cli.command("fail", cmd("Fail with suggestions", { c =>
+        c.fail(incur.Error { code: "NOPE", message: "nope", retryable: .Some(false), cta: .Some(cta(["items"])) }) }))
+    cli.command("throws", cmd("Throw an error", { c => c.fail(incur.Error.new("kaput")) }))
+    let admin = incur.Cli.new("admin", incur.Options { description: .Some("Admin commands") })
+    admin.use_middleware({ c => if read_text(c.globals, "region") == "eu" { .None } else { .Some(incur.Error { code: "REGION", message: "eu only" }) } })
+    admin.command("stats", cmd("Show stats", { _ => data(obj([("users", .Int(3))])) }))
+    cli.group(admin)
+    cli
+}
+
+/// Adds an entry after an object's.
+priv fn extended_with(value: incur.Value, name: str, last: incur.Value) -> incur.Value {
+    let .Object(object) = value else { return .Null }
+    let out = object.clone()
+    out.put(name, last.clone())
+    .Object(out)
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct GatewayEnv {
+    /// Mode
+    gateway_mode: Option<str> = .None
+}
+
+priv fn guard_gateway(mut c: incur.Context) -> Option<incur.Error> {
+    let mode = read_text(c.env, "GATEWAY_MODE")
+    c.set("mode", .Str(if mode.is_empty() { "allow" } else { mode.clone() }))
+    match mode {
+        "deny" => .Some(incur.Error { code: "DENIED", message: "gateway denied", cta: .Some(cta(["status"])) }),
+        "throw" => .Some(incur.Error.new("middleware threw")),
+        _ => .None,
+    }
+}
+
+/// A gateway to the upstream API.
+priv fn local(description: str) -> incur.Gateway { incur.Gateway { fetch: .Local(upstream), description: incur.non_empty(.Some(description.clone())) } }
+
+priv fn gateway() -> incur.Cli {
+    let cli = incur.Cli.new("gateway", incur.Options { description: .Some("Fetch gateways"), env: .Some(incur.schema_of<GatewayEnv>()), ..bare_options() })
+    cli.use_middleware(guard_gateway)
+    cli.gateway("api", local("Upstream API"))
+    cli.gateway("v1", incur.Gateway { base_path: .Some("/v1"), ..local("") })
+    let headers: Vec<incur.http.Header> = [incur.http.Header { name: "authorization", value: "Bearer hosted" }, incur.http.Header { name: "x-default", value: "yes" }]
+    cli.gateway("hosted", incur.Gateway { fetch: incur.fetch.Source.from_request("http://hosted.test/base/", headers), description: .Some("Hosted API") })
+    cli.gateway("offline", incur.Gateway { fetch: incur.fetch.Source.from_request("http://offline.test", []), description: .Some("Unreachable API") })
+    cli.gateway("secret", incur.Gateway { output_policy: .Some(.AgentOnly), ..local("Agent-only API") })
+    cli.command("status", cmd("Local command", { _ => data(flag("ok")) }))
+    let nested = incur.Cli.new("nested", incur.Options { description: .Some("Nested gateways") })
+    nested.gateway("api", local("Nested API"))
+    cli.group(nested)
+    cli
+}
+
+priv fn proxy() -> incur.Cli {
+    let cli = incur.Cli.new("proxy", incur.Options { description: .Some("Root fetch with commands"), fetch: .Some(.Local(upstream)), ..bare_options() })
+    cli.command("local", cmd("Local command", { _ => data(flag("local")) }))
+    cli
+}
+
+priv fn raw() -> incur.Cli {
+    incur.Cli.new("raw", incur.Options { description: .Some("Root fetch only"), fetch: .Some(.Local(upstream)), ..bare_options() })
+}
+
+priv fn group(path: str, description: str) -> incur.openapi.Group { incur.openapi.Group { path: path.clone(), description: description.clone() } }
+
+priv fn oa() -> incur.Cli {
+    let cli = incur.Cli.new("oa", incur.Options { description: .Some("OpenAPI commands"), config: .Some(incur.Config {}), ..bare_options() })
+    let pets: Option<incur.openapi.Spec> = .Some(.Json(PET_SPEC))
+    cli.gateway("ops", incur.Gateway { openapi: pets.clone(), ..local("Operation mode") })
+    cli.gateway("ns", incur.Gateway {
+        base_path: .Some("/base"),
+        openapi: pets.clone(),
+        openapi_config: incur.openapi.Config {
+            mode: .Namespace,
+            groups: [group("pets", "Pet operations"), group("v2 users", "Users (v2)"), group("missing", "Ignored"), group("pets petId get", "Leaf")],
+            forward_headers: ["x-forward", "x-api-key"],
+        },
+        ..local("Namespace mode"),
+    })
+    cli.gateway("latest", incur.Gateway {
+        openapi: pets.clone(),
+        openapi_config: incur.openapi.Config {
+            mode: .Namespace, versions: .Latest, security: false, include: .Some({ o => o.method != "delete" && !o.path.starts_with("/store") }),
+        },
+        ..local("Latest versions only"),
+    })
+    cli.gateway("compact", incur.Gateway {
+        openapi: pets, openapi_config: incur.openapi.Config { compact: true, include: .Some({ o => o.path == "/search" }) }, mcp: false, ..local("Compact schemas"),
+    })
+    cli.gateway("composed", incur.Gateway { openapi: .Some(.Json(COMPOSED_SPEC)), ..local("Composed request bodies") })
+    cli.gateway("url", incur.Gateway { openapi: .Some(.Url("http://hosted.test/openapi.json")), ..local("Spec from a URL") })
+    cli.gateway("rel", incur.Gateway {
+        fetch: incur.fetch.Source.from_request("http://hosted.test/svc", []),
+        description: .Some("Spec relative to a hosted source"),
+        openapi: .Some(.Url("openapi.json")),
+        output_policy: .Some(.AgentOnly),
+    })
+    cli
+}
+
+priv fn oaroot() -> incur.Cli {
+    incur.Cli.new("oaroot", incur.Options {
+        description: .Some("Root OpenAPI commands"),
+        fetch: .Some(.Local(upstream)),
+        openapi: .Some(.Json(MINI_SPEC)),
+        openapi_config: incur.openapi.Config { mode: .Namespace },
+        ..bare_options(.Some("0.1.0")),
+    })
+}
+
+/// The tools the fake MCP server lists.
+priv const FAKE_TOOLS: str = """
+{"tools":[{"name":"structured","description":"Structured result","inputSchema":{"type":"object","properties":{
+"count":{"type":"integer","description":"Count"},"label":{"type":"string"},"on":{"type":"boolean"},"ratio":{"type":["number","null"]},
+"tags":{"type":["array","null"],"items":{"type":"string"}},
+"ref":{"type":["string","array"],"items":{"type":"string"},"maxLength":3,"description":"Ref"},
+"size":{"type":["string","integer"]},"mode":{"type":["string","integer"],"default":"auto"},"strict":{"type":["string","boolean"]},
+"shape":{"type":["object","array","null"]}},"required":["count"]},
+"outputSchema":{"type":"object","properties":{"total":{"type":"number"}}},"annotations":{"readOnlyHint":true}},
+{"name":"mixed","description":"Required multi-type input","inputSchema":{"type":"object",
+"properties":{"key":{"type":["string","array"],"items":{"type":"string"}}},"required":["key"]}},
+{"name":"headers","description":"Echo MCP headers"},
+{"name":"texts","description":"Two text items","outputSchema":{"type":"string"}},
+{"name":"words","description":"Non-JSON text"},
+{"name":"none","description":"No content"},
+{"name":"tool-error","description":"Tool error result"},
+{"name":"silent-error","description":"Tool error without text"},
+{"name":"rpc-error","description":"JSON-RPC error"},
+{"name":"http-error","description":"HTTP error"},
+{"name":"sse","description":"SSE response"},
+{"name":"sse-other","description":"SSE without a matching message"},
+{"name":"empty-body","description":"Empty response body"}]}
+"""
+
+/// A fake streamable-HTTP MCP server with canned tool results.
+priv fn fake_mcp(request: incur.http.Request) -> incur.http.Response {
+    let message = document(request.body.clone() ?? "")
+    let id = read(message, "id")
+    match read_text(message, "method") {
+        "initialize" => {
+            let info = obj([("name", text("fake")), ("version", text("1.0.0"))])
+            let response = rpc(id, "result", obj([("protocolVersion", text("2025-06-18")), ("capabilities", obj([("tools", obj([]))])), ("serverInfo", info)]))
+            response.headers.set("mcp-session-id", "fake-session")
+            return response
+        }
+        "notifications/initialized" => return incur.http.Response { status: 202 },
+        "tools/list" => return rpc(id, "result", document(FAKE_TOOLS)),
+        _ => {}
+    }
+    let call = read(message, "params")
+    let args = call.get_cloned("arguments") ?? incur.Value.empty_object()
+    match read_text(call, "name") {
+        "structured" => {
+            let total = obj([("total", .Float((read(args, "count").as_f64() ?? 0.0) * 2.0)), ("args", args)])
+            rpc(id, "result", obj([("content", .Array([item("ignored")])), ("structuredContent", total)]))
+        }
+        "headers" => {
+            replied(id, [incur.json.stringify(obj([
+                ("session", header(request, "mcp-session-id")), ("version", header(request, "mcp-protocol-version")),
+                ("custom", header(request, "x-custom")), ("accept", header(request, "accept")),
+            ]))])
+        }
+        "mixed" => replied(id, [incur.json.stringify(args)]),
+        "texts" => replied(id, ["first", "second"]),
+        "words" => replied(id, ["just words"]),
+        "none" => rpc(id, "result", obj([])),
+        "tool-error" => rpc(id, "result", failed(item("remote failed"))),
+        "silent-error" => rpc(id, "result", failed(obj([("type", text("image")), ("data", text(""))]))),
+        "rpc-error" => rpc(id, "error", obj([("code", .Int(-32000)), ("message", text("rpc failed"))])),
+        "http-error" => incur.http.Response.text("unavailable", 503),
+        "sse" => {
+            let result = rpc(id, "result", obj([("content", .Array([item("{\"via\":\"sse\"}")]))])).body.clone()
+            let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: $result\n\n"
+            incur.http.Response.text(body, 200, .Some("text/event-stream"))
+        }
+        "sse-other" => incur.http.Response.text("data: {\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":{}}\n\n", 200, .Some("text/event-stream")),
+        _ => incur.http.Response.text("", 200, .Some("application/json")),
+    }
+}
+
+/// Returns a failed tool result.
+priv fn failed(content: incur.Value) -> incur.Value { obj([("content", .Array([content.clone()])), ("isError", .Bool(true))]) }
+
+/// Reads a request header, or null when it is absent.
+priv fn header(request: incur.http.Request, name: str) -> incur.Value {
+    if request.headers.get(name) is .Some(value) { .Str(value.to_owned()) } else { .Null }
+}
+
+/// Returns a text content item.
+priv fn item(s: str) -> incur.Value { obj([("type", text("text")), ("text", text(s))]) }
+
+/// Answers a JSON-RPC request with its `result` or `error`.
+priv fn rpc(id: incur.Value, key: str, value: incur.Value) -> incur.http.Response {
+    let out = incur.Object.new()
+    out.put_str("jsonrpc", "2.0")
+    if !id.is_null() { out.put("id", id.clone()) }
+    out.put(key, value.clone())
+    incur.http.Response.json(.Object(out))
+}
+
+/// Answers a tool call with text items.
+priv fn replied(id: incur.Value, items: [str]) -> incur.http.Response { rpc(id, "result", obj([("content", .Array([item(s) for s in items]))])) }
+
+priv fn remote() -> incur.Cli {
+    let cli = incur.Cli.new("remote", incur.Options { description: .Some("Remote MCP servers"), ..bare_options() })
+    let servers = [
+        ("direct", "Direct discovery", "tools"), ("catalog", "Progressive discovery", "catalog"), ("paged", "Progressive discovery across pages", "app"),
+        ("session", "Stateful server", "web"),
+    ]
+    for s in servers { cli.mcp_source(s.0, incur.McpSource { url: "http://${s.2}.test/mcp", description: .Some(s.1.clone()) }) }
+    cli.mcp_source("fake", incur.McpSource {
+        url: "http://fake.test/mcp",
+        description: .Some("Canned server"),
+        output_policy: .Some(.AgentOnly),
+        headers: [incur.http.Header { name: "x-custom", value: "yes" }],
+    })
+    cli.command("local", cmd("Local command", { _ => data(flag("local")) }))
+    cli
+}
+
+/// Returns options for a CLI that tests updates. An empty version leaves it out.
+priv fn updates(version: str, update: incur.Update) -> incur.Options {
+    incur.Options { version: incur.non_empty(.Some(version.clone())), sync: .None, update: .Some(update.clone()) }
+}
+
+/// Returns the reference CLI with a name.
+pub fn create(name: str) -> Option<incur.Cli> {
+    let custom = incur.Update { custom_check: true, custom_install: true, deferred: true }
+    .Some(match name {
+        "app" => app(),
+        "ask" => ask(),
+        "bare" => incur.Cli.new("bare", bare_options()),
+        "catalog" => catalog(),
+        "cfg" => cfg(),
+        "dupe" => dupe(),
+        "gateway" => gateway(),
+        "globals" => globals(),
+        "greet" => greet(),
+        "hdrarray" => bad_headers(name, [("tags", "Tags")]),
+        "hdrdupe" => bad_headers(name, [("a", "Same"), ("b", "same")]),
+        "hdrempty" => bad_headers(name, [("a", "")]),
+        "hdrkey" => bad_headers(name, [("a", "A"), ("missing", "Missing")]),
+        "hdrnewline" => bad_headers(name, [("a", "A\n")]),
+        "hdrnumber" => bad_headers(name, [("n", "N")]),
+        "hdrtoken" => bad_headers(name, [("a", "Bad Header")]),
+        "kb" => kb(),
+        "kbbad" => kbbad(),
+        "kit" => kit_cli(name, Kit {}),
+        "kitbad" => kit_cli(name, Kit { package: "Bad Name", version: "1" }),
+        "kitcmd" => kit_cli(name, Kit { mcp: incur.Mcp { agents: ["cursor", "amp"], command: .Some("kit serve --stdio") } }),
+        "kitcwd" => kit_cli(name, Kit { cwd: "vendor" }),
+        "kitpkg" => kit_cli(name, Kit { package: "@acme/kit", mcp: incur.Mcp { name: .Some("acme"), agents: ["amp"] } }),
+        "kitrun" => kit_cli(name, Kit { command: "bunx @acme/kit" }),
+        "kitver" => kit_cli(name, Kit { package: "kitver", version: "latest" }),
+        "oa" => oa(),
+        "oaroot" => oaroot(),
+        "painted" => painted(),
+        "paintedleaf" => paintedleaf(),
+        "params" => params(),
+        "plain" => plain(),
+        "proxy" => proxy(),
+        "raw" => raw(),
+        "remote" => remote(),
+        "rooted" => rooted(),
+        "shadow" => shadow(),
+        "shadowall" => shadowall(),
+        "spaced" => kit_cli("kit tool", Kit {}),
+        "tools" => tools(),
+        "upd" => update_cli(name, incur.Options {
+            description: .Some("Custom updates"), version: .Some("1.0.0"), update: .Some(incur.Update { custom_check: true, custom_install: true }),
+        }, .Some("Show status")),
+        "updbad" => update_cli(name, updates("", incur.Update { package: .Some("Bad Name!") })),
+        "updbeta" => update_cli(name, incur.Options { description: .Some("Prerelease updates"), ..updates("1.0.0-beta.2", custom) }, .Some("Show status")),
+        "updcheck" => update_cli(name, updates("1.0.0", custom)),
+        "updnone" => update_cli(name, updates("1.0.0", incur.Update { custom_check: true })),
+        "updpkg" => update_cli(name, incur.Options { description: .Some("Package updates"), ..updates("", incur.Update {}) }),
+        "view" => view_cli(),
+        "viewhost" => viewhost(),
+        "viewmissing" => viewmissing(),
+        "viewscheme" => viewscheme(),
+        "web" => web(),
+        _ => return .None,
+    })
+}

@@ -1,0 +1,390 @@
+/// MCP protocol revision 2026-07-28: per-request `_meta` envelopes, `server/discover` and the HTTP
+/// validation ladder, as `@modelcontextprotocol/server` serves them.
+namespace incur.mcp.modern
+
+/// The modern protocol revision the server speaks.
+pub const VERSION: str = "2026-07-28"
+
+/// The `_meta` key that holds the client's capabilities.
+pub const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const INFO_KEY: str = "io.modelcontextprotocol/clientInfo"
+priv const LOG_KEY: str = "io.modelcontextprotocol/logLevel"
+
+/// Returns an object with the given properties, in order.
+pub fn object(move entries: Vec<(str, incur.Value)>) -> incur.Value {
+    let out = incur.Object.new()
+    for entry in move entries {
+        let (key, value) = move entry
+        out.put(key, move value)
+    }
+    .Object(out)
+}
+
+/// The role of a JSON-RPC message.
+@derive(Copy, Eq)
+pub enum Kind { Request, Notification, Response, Invalid }
+
+/// Classifies a message as the MCP SDK's JSON-RPC schemas do.
+pub fn Kind.of(message: incur.Value) -> Kind {
+    if message.get_str("jsonrpc") != .Some("2.0") { return .Invalid }
+    let id = message.get_view("id")
+    if id is .Some(given) && !is_id(given) { return .Invalid }
+    if message.get_view("method") is .Some(method) {
+        if !(method is .Str(_)) || !only_keys(message, ["jsonrpc", "id", "method", "params"]) { return .Invalid }
+        if message.get_view("params") is .Some(params) {
+            if !params.is_object() { return .Invalid }
+            if params.get_view("_meta") is .Some(meta) {
+                if !meta.is_object() { return .Invalid }
+                if meta.get_view("progressToken") is .Some(token) && !is_id(token) { return .Invalid }
+            }
+        }
+        return if id.is_some() { .Request } else { .Notification }
+    }
+    if message.get_view("result") is .Some(result) {
+        return if id.is_some() && result.is_object() && only_keys(message, ["jsonrpc", "id", "result"]) { .Response } else { .Invalid }
+    }
+    let .Some(error) = message.get_view("error") else { return .Invalid }
+    let valid = only_keys(message, ["jsonrpc", "id", "error"]) && error.get_view("code") is .Some(.Int(_)) && error.get_str("message").is_some()
+    if valid { .Response } else { .Invalid }
+}
+
+/// Whether a value is a JSON-RPC id or progress token: a string or an integer.
+priv fn is_id(value: incur.Value) -> bool {
+    match value {
+        .Str(_) | .Int(_) => true,
+        .Float(f) => f.trunc() == f,
+        _ => false,
+    }
+}
+
+/// Whether an object has no keys beyond `allowed`.
+priv fn only_keys(value: incur.Value, allowed: Vec<str>) -> bool {
+    let .Object(object) = value else { return false }
+    for entry in object.entries {
+        if !allowed.contains(entry.key) { return false }
+    }
+    true
+}
+
+/// Returns a request's method, or an empty string.
+pub fn method_of(message: incur.Value) -> str { message.get_str("method") ?? "" }
+
+/// Returns a request's params, or an empty object.
+pub fn params_of(message: incur.Value) -> incur.Value { message.get_cloned("params") ?? incur.Value.empty_object() }
+
+/// An envelope problem.
+pub struct Issue {
+    /// The path of the key.
+    pub key: str
+    /// What is wrong with it.
+    pub problem: str
+}
+
+/// A JSON-RPC error a request is rejected with.
+pub struct Reject {
+    /// The JSON-RPC error code.
+    pub code: i64
+    /// What went wrong.
+    pub message: str
+    /// Details for the client.
+    pub data: Option<incur.Value> = .None
+}
+
+/// Returns the `error` object.
+pub fn Reject.to_value(r: Reject) -> incur.Value {
+    let out = incur.Object.new()
+    out.put("code", .Int(r.code))
+    out.put_str("message", r.message)
+    if r.data is .Some(data) { out.put("data", data.clone()) }
+    .Object(out)
+}
+
+/// Returns the rejection as a JSON-RPC response, `id` first as stdio writes it.
+pub fn Reject.response(r: Reject, id: incur.Value) -> incur.Value {
+    object([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("error", r.to_value())])
+}
+
+/// Whether a protocol revision belongs to the 2026-07-28 era.
+priv fn is_modern(revision: str) -> bool { revision.cmp(VERSION) != .Less }
+
+/// Returns the `_meta` object of params, or an empty object.
+priv fn meta_of(params: incur.Value) -> incur.Value {
+    let meta = params.get_cloned("_meta") ?? .Null
+    if meta.is_object() { meta } else { incur.Value.empty_object() }
+}
+
+/// Whether params name a protocol version in `_meta`.
+pub fn has_claim(params: incur.Value) -> bool { meta_of(params).get_view(VERSION_KEY).is_some() }
+
+/// The protocol version params name in `_meta`, when it is a string.
+pub fn claimed(params: incur.Value) -> Option<str> { meta_of(params).get_str(VERSION_KEY) }
+
+/// Zod's message for a property of the wrong type.
+priv fn expected(what: str, object: incur.Value, key: str) -> str {
+    let received = if object.get_view(key) is .Some(value) { incur.mcp.type_name(value) } else { "undefined" }
+    "Invalid input: expected $what, received $received"
+}
+
+/// The envelope schema's issues, in schema order.
+priv fn schema_issues(meta: incur.Value) -> Vec<Issue> {
+    let issues: Vec<Issue> = []
+    if meta.get_str(VERSION_KEY).is_none() { issues.push(Issue { key: VERSION_KEY, problem: expected("string", meta, VERSION_KEY) }) }
+    if meta.get_cloned(INFO_KEY) is .Some(info) {
+        if info.is_object() {
+            for name in ["name", "version"] {
+                if info.get_str(name).is_none() { issues.push(Issue { key: "$INFO_KEY.$name", problem: expected("string", info, name) }) }
+            }
+        } else {
+            issues.push(Issue { key: INFO_KEY, problem: expected("object", meta, INFO_KEY) })
+        }
+    }
+    let capabilities = meta.get_view(CAPABILITIES_KEY)
+    if !(capabilities is .Some(.Object(_))) { issues.push(Issue { key: CAPABILITIES_KEY, problem: expected("object", meta, CAPABILITIES_KEY) }) }
+    if meta.get_view(LOG_KEY).is_some() {
+        let levels: Vec<str> = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+        if !levels.contains(meta.get_str(LOG_KEY) ?? "") {
+            let options = std.text.join(["\"$level\"" for level in levels], "|")
+            issues.push(Issue { key: LOG_KEY, problem: "Invalid option: expected one of $options" })
+        }
+    }
+    issues
+}
+
+/// The issues of params' `_meta` as a per-request envelope: missing keys first, then schema issues.
+pub fn params_issues(params: incur.Value) -> Vec<Issue> {
+    let meta = meta_of(params)
+    let issues = [Issue { key: key.clone(), problem: "missing" } for key in [VERSION_KEY, CAPABILITIES_KEY] if meta.get_view(key).is_none()]
+    for issue in schema_issues(meta) {
+        // A required key either is missing or has a schema issue.
+        if meta.get_view(issue.key).is_some() || issue.key.starts_with(INFO_KEY) { issues.push(issue.clone()) }
+    }
+    issues
+}
+
+/// Whether params carry a valid envelope naming a modern revision.
+pub fn valid_claim(params: incur.Value) -> bool {
+    let .Some(claim) = claimed(params) else { return false }
+    is_modern(claim) && params_issues(params).is_empty()
+}
+
+/// The error a modern-era server answers a request with when its envelope is invalid.
+pub fn envelope_error(params: incur.Value) -> Option<str> {
+    let meta = meta_of(params)
+    let present = false
+    for key in [VERSION_KEY, INFO_KEY, CAPABILITIES_KEY, LOG_KEY] {
+        if meta.get_view(key).is_some() { present = true }
+    }
+    if !present { return .Some("Request is missing the required _meta envelope for protocol revision 2026-07-28 ($VERSION_KEY, $CAPABILITIES_KEY)") }
+    let issues = schema_issues(meta)
+    if issues.is_empty() { return .None }
+    let listed = std.text.join([issue.problem.clone() for issue in issues], "; ")
+    .Some("Invalid _meta envelope for protocol revision 2026-07-28: $listed")
+}
+
+/// Stamps `resultType`, cache hints and the server identity on a modern result.
+pub fn encode(method: str, result: incur.Value, move info: incur.Value, cache: incur.mcp.CacheHint) -> incur.Value {
+    let out = incur.Object.new()
+    if result is .Object(given) {
+        for entry in given.entries { out.put(entry.key, entry.value.clone()) }
+    }
+    if result.get_str("resultType") != .Some("input_required") { out.put_str("resultType", "complete") }
+    // The server's hints cover lists and discovery; reads keep the defaults.
+    let hint: Option<incur.mcp.CacheHint> = match method {
+        "tools/list" | "prompts/list" | "resources/list" | "resources/templates/list" | "server/discover" => .Some(cache),
+        "resources/read" => .Some(incur.mcp.CacheHint {}),
+        _ => .None,
+    }
+    if hint is .Some(h) {
+        out.put("ttlMs", .Float(h.ttl_ms))
+        out.put_str("cacheScope", if h.cache_scope == .Public { "public" } else { "private" })
+    }
+    let meta = incur.Object.new()
+    if result.get_view("_meta") is .Some(given) && given is .Object(entries) {
+        for entry in entries.entries { meta.put(entry.key, entry.value.clone()) }
+    }
+    meta.put("io.modelcontextprotocol/serverInfo", info)
+    out.put("_meta", .Object(meta))
+    .Object(out)
+}
+
+/// Returns a header and body disagreement.
+pub fn mismatch(header: str, body: str) -> Reject {
+    let pair = object([("header", .Str(header.clone())), ("body", .Str(body.clone()))])
+    Reject { code: -32020, message: "Bad Request: the request headers and body disagree: $body", data: .Some(object([("mismatch", pair)])) }
+}
+
+/// Returns an invalid-envelope error for an issue.
+pub fn envelope_reject(issue: Issue) -> Reject {
+    let envelope = object([("key", .Str(issue.key.clone())), ("problem", .Str(issue.problem.clone()))])
+    Reject {
+        code: -32602,
+        message: "Invalid _meta envelope for protocol revision 2026-07-28: ${issue.key}: ${issue.problem}",
+        data: .Some(object([("envelope", envelope)])),
+    }
+}
+
+/// Returns the `UnsupportedProtocolVersion` error for a requested revision.
+pub fn unsupported(requested: str) -> Reject {
+    let data = object([("supported", incur.Value.from_strs([VERSION])), ("requested", .Str(requested.clone()))])
+    Reject { code: -32022, message: "Unsupported protocol version: $requested", data: .Some(data) }
+}
+
+/// Returns the `UnsupportedProtocolVersion` error for an `initialize` request.
+pub fn initialize_reject(params: incur.Value) -> Reject {
+    if params.get_str("protocolVersion") is .Some(requested) { return unsupported(requested) }
+    Reject {
+        code: -32022,
+        message: "Unsupported protocol version: the request did not name a protocol version",
+        data: .Some(object([("supported", incur.Value.from_strs([VERSION]))])),
+    }
+}
+
+/// The standard MCP request headers, trimmed of spaces and tabs.
+pub struct Headers {
+    /// `Mcp-Protocol-Version`.
+    pub version: Option<str>
+    /// `Mcp-Method`.
+    pub method: Option<str>
+    /// `Mcp-Name`.
+    pub name: Option<str>
+}
+
+/// Reads the standard headers of a request.
+pub fn Headers.of(request: incur.http.Request) -> Headers {
+    Headers {
+        version: trimmed(request, "mcp-protocol-version"),
+        method: trimmed(request, "mcp-method"),
+        name: trimmed(request, "mcp-name"),
+    }
+}
+
+priv fn trimmed(request: incur.http.Request, name: str) -> Option<str> {
+    let .Some(value) = request.headers.get(name) else { return .None }
+    .Some(value.trim_bytes({ b => b == ' ' || b == '\t' }))
+}
+
+/// Whether an MCP POST body claims the 2026-07-28 revision, by header or by `_meta`.
+pub fn is_modern_request(headers: Headers, body: incur.Value) -> bool {
+    if headers.version is .Some(version) && is_modern(version) { return true }
+    if body is .Array(messages) {
+        for message in messages {
+            if has_claim(params_of(message)) { return true }
+        }
+        return false
+    }
+    has_claim(params_of(body))
+}
+
+/// Returns the revision a modern-claiming body is served under.
+pub fn route(headers: Headers, body: incur.Value) -> str fails { Reject } {
+    if body is .Array(messages) {
+        if messages.is_empty() { fail Reject { code: -32600, message: "Bad Request: empty JSON-RPC batch" } }
+        for message in messages {
+            if has_claim(params_of(message)) {
+                fail Reject { code: -32600, message: "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later" }
+            }
+            if Kind.of(message) == .Invalid { fail Reject { code: -32600, message: "Bad Request: JSON-RPC batch contains an invalid message" } }
+        }
+        fail Reject { code: -32600, message: "Bad Request: JSON-RPC batches are not supported by this endpoint" }
+    }
+    match Kind.of(body) {
+        .Invalid => fail Reject { code: -32600, message: "Bad Request: the request body is not a valid JSON-RPC message" },
+        .Response => fail Reject { code: -32600, message: "Bad Request: JSON-RPC responses cannot be posted to this endpoint" },
+        .Notification => route_notification(headers, body)?,
+        .Request => route_request(headers, body)?,
+    }
+}
+
+priv fn route_notification(headers: Headers, body: incur.Value) -> str fails { Reject } {
+    let params = params_of(body)
+    let method = method_of(body)
+    let revision = headers.version.clone() ?? ""
+    if has_claim(params) {
+        // A claim that is not a string is the envelope's protocol version issue.
+        let .Some(claim) = claimed(params) else {
+            fail envelope_reject(Issue { key: VERSION_KEY, problem: expected("string", meta_of(params), VERSION_KEY) })
+        }
+        if headers.version is .Some(header) && header != claim {
+            fail mismatch(header, "the notification envelope names protocol version $claim but the MCP-Protocol-Version header names $header")
+        }
+        revision = claim
+    }
+    if headers.method is .Some(named) && is_modern(revision) && named != method {
+        fail mismatch(named, "the notification body names method $method but the Mcp-Method header names $named")
+    }
+    revision
+}
+
+priv fn route_request(headers: Headers, body: incur.Value) -> str fails { Reject } {
+    let params = params_of(body)
+    let method = method_of(body)
+    if method == "initialize" && !valid_claim(params) {
+        if headers.version is .Some(header) && is_modern(header) {
+            fail mismatch(header, "an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header")
+        }
+        fail initialize_reject(params)
+    }
+    let issues = params_issues(params)
+    if has_claim(params) {
+        if !issues.is_empty() { fail envelope_reject(issues[0]) }
+        let claim = claimed(params) ?? ""
+        if headers.version is .Some(header) && header != claim {
+            fail mismatch(header, "the body envelope names protocol version $claim but the MCP-Protocol-Version header names $header")
+        }
+        if headers.method is .Some(named) && named != method {
+            fail mismatch(named, "the body names method $method but the Mcp-Method header names $named")
+        }
+        return claim
+    }
+    let missing: Vec<str> = if params.get_view("_meta").is_some() { [issue.key.clone() for issue in issues if issue.problem == "missing"] } else { ["_meta"] }
+    let names = std.text.join(missing, ", ")
+    let header = headers.version.clone() ?? ""
+    fail Reject {
+        code: -32602,
+        message: "Invalid params: the MCP-Protocol-Version header names protocol revision $header, but the request is missing the required per-request envelope key(s): $names",
+        data: .Some(object([("envelope", object([("missing", incur.Value.from_strs(missing))]))])),
+    }
+}
+
+/// Decodes an `Mcp-Name` value: a `=?base64?...?=` sentinel carries canonical Base64 UTF-8. Returns
+/// `.None` when the payload is invalid.
+pub fn decode_name(value: str) -> Option<str> {
+    if !value.starts_with("=?base64?") || !value.ends_with("?=") { return .Some(value.clone()) }
+    let payload = if value.len() >= 11 { value[9..value.len() - 2].clone() } else { "" }
+    let data = payload.find("=") ?? payload.len()
+    // Canonical Base64: whole groups of four, with at most two padding characters.
+    if payload.len() % 4 != 0 || payload.len() - data > 2 { return .None }
+    if payload.skip_bytes(data, { b => b == '=' }) != payload.len() { return .None }
+    try { .Some(std.text.from_utf8(std.enc.base64_decode_vec_with(payload, .Standard, .Lenient)?)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Checks the standard request headers of a modern request against its body.
+pub fn check_headers(headers: Headers, message: incur.Value, revision: str) fails { Reject } {
+    let method = method_of(message)
+    if headers.version.is_none() {
+        fail mismatch("(missing)", "the body envelope names protocol version $revision but the required MCP-Protocol-Version header is absent")
+    }
+    if headers.method.is_none() { fail mismatch("(missing)", "the body names method $method but the required Mcp-Method header is absent") }
+    let field = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        _ => return,
+    }
+    let value = params_of(message).get_str(field)
+    let .Some(header) = headers.name else {
+        if value is .Some(named) { fail mismatch("(missing)", "the body carries params.$field=\"$named\" but the required Mcp-Name header is absent") }
+        return
+    }
+    let .Some(decoded) = decode_name(header) else { fail mismatch(header, "the Mcp-Name header carries an invalid Base64 sentinel value") }
+    if value is .Some(named) && named != decoded {
+        fail mismatch(header, "the body carries params.$field=\"$named\" but the Mcp-Name header names \"$decoded\"")
+    }
+}
+
+/// Whether a `content-type` header names JSON.
+pub fn is_json(content_type: str) -> bool {
+    let kind = content_type[..content_type.find(";") ?? content_type.len()].trim_bytes({ b => b == ' ' || b == '\t' })
+    std.text.eq_ignore_ascii_case(kind, "application/json")
+}

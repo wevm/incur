@@ -1,0 +1,322 @@
+/// Commands, their run context, results and middleware.
+namespace incur
+
+/// How output is encoded.
+@derive(Copy, Eq)
+pub enum Format { Toon, Json, Yaml, Md, Jsonl }
+
+/// Returns the name `--format` accepts.
+pub fn Format.name(f: Format) -> str {
+    match f { .Toon => "toon", .Json => "json", .Yaml => "yaml", .Md => "md", .Jsonl => "jsonl" }
+}
+
+/// Returns the format with a name `--format` accepts.
+pub fn Format.from_name(name: str) -> Option<Format> {
+    match name {
+        "toon" => .Some(.Toon),
+        "json" => .Some(.Json),
+        "yaml" => .Some(.Yaml),
+        "md" => .Some(.Md),
+        "jsonl" => .Some(.Jsonl),
+        _ => .None,
+    }
+}
+
+/// Where a command's output may appear.
+@derive(Copy, Eq)
+pub enum OutputPolicy {
+    /// Humans and agents see the data.
+    All
+    /// Only agents see the data. Terminals see suggestions and errors only.
+    AgentOnly
+}
+
+/// One streamed item: data, or a failure that ends the stream.
+pub enum Chunk {
+    /// A data chunk.
+    Data(Value)
+    /// A failure.
+    Failure(Error)
+}
+
+/// What a command returns.
+pub enum Outcome {
+    /// Data, or `.None` for no data, with suggested next commands.
+    Data { value: Option<Value>, cta: Option<CtaBlock> }
+    /// Chunks written after the ones `Context.emit` already wrote, with suggestions shown after
+    /// the stream.
+    Stream { chunks: Vec<Chunk>, cta: Option<CtaBlock> }
+    /// A failure, with its suggestions in `Error.cta`.
+    Failure(Error)
+}
+
+/// Returns an outcome without data.
+pub fn Outcome.none() -> Outcome { .Data { value: .None, cta: .None } }
+
+/// Attaches suggested next commands.
+pub fn Outcome.with_cta(outcome: Outcome, move block: CtaBlock) -> Outcome {
+    match outcome {
+        .Data { value, .. } => .Data { value: value.clone(), cta: .Some(block) },
+        .Stream { chunks, .. } => .Stream { chunks: chunks.clone(), cta: .Some(block) },
+        .Failure(e) => .Failure(Error { cta: .Some(block), ..e.clone() }),
+    }
+}
+
+/// The context a command and its middleware receive.
+pub struct Context {
+    /// Whether the consumer is an agent (stdout is not a terminal).
+    pub agent: bool = true
+    /// Positional arguments, validated against the command's schema.
+    pub args: Value = Value.Object(Object {})
+    /// The resolved command path, such as `pr list`, or the CLI name for a root command.
+    pub command: str = ""
+    /// The command path with aliases resolved, empty for a root command. Match on it to tell
+    /// commands apart.
+    pub route: str = ""
+    /// The binary name the user invoked.
+    pub display_name: str = ""
+    /// Environment variables: the command's in its handler, the CLI's in middleware.
+    pub env: Value = Value.Object(Object {})
+    /// The resolved output format.
+    pub format: Format = Format.Toon
+    /// Whether the user passed `--format` or `--json`.
+    pub format_explicit: bool = false
+    /// Global options.
+    pub globals: Value = Value.Object(Object {})
+    /// The CLI name.
+    pub name: str = ""
+    /// Named options, validated against the command's schema.
+    pub options: Value = Value.Object(Object {})
+    /// Variables middleware sets and handlers read.
+    pub vars: Object = Object {}
+    /// The CLI version.
+    pub version: Option<str> = .None
+    /// The HTTP request when the command runs through `Server.handle`.
+    pub request: Option<incur.http.Request> = .None
+    /// Elicitation for a 2026-07-28 MCP tool call.
+    pub elicitation: Option<Elicitation> = .None
+    /// Writes chunks as `emit` receives them. Without one, chunks wait in `emitted`.
+    pub live: Option<LiveStream> = .None
+    /// Chunks `emit` received that no live stream wrote.
+    pub emitted: Vec<Chunk> = []
+    /// Whether `emit` was called, which makes the command's result a stream.
+    pub streaming: bool = false
+}
+
+/// How the CLI writes chunks while a command runs.
+@derive(Copy)
+pub struct LiveStream {
+    /// The chunk format.
+    pub format: Format
+    /// Whether this consumer sees data.
+    pub render: bool = true
+    /// `--token-limit`.
+    pub token_limit: Option<f64> = .None
+    /// `--token-offset`.
+    pub token_offset: Option<f64> = .None
+}
+
+/// Returns data as a successful outcome.
+pub fn Context.ok<T: Schema>(c: Context, data: T) -> Outcome {
+    let value = incur.json.normalize(Schema.encode(data))
+    .Data { value: if value is .Null { .None } else { .Some(value) }, cta: .None }
+}
+
+/// Returns a failure with a machine-readable code.
+pub fn Context.error(c: Context, code: str, message: str) -> Outcome {
+    .Failure(Error { code: code.clone(), message: message.clone() })
+}
+
+/// Returns a failure.
+pub fn Context.fail(c: Context, move error: Error) -> Outcome { .Failure(error) }
+
+/// Returns a list of chunks as a stream, which ends at the first failure.
+pub fn Context.stream(c: Context, move chunks: Vec<Chunk>) -> Outcome { .Stream { chunks, cta: .None } }
+
+/// Sends one chunk of streamed data. Terminals and JSON Lines readers see it at once; other
+/// formats collect the chunks until the command returns, whose outcome ends the stream.
+pub fn Context.emit<T: Schema>(mut c: Context, data: T) needs { std.sys.Stdio } {
+    let value = incur.json.normalize(Schema.encode(data))
+    c.streaming = true
+    if c.live is .Some(live) { incur.cli.write_chunk(live, value) } else { c.emitted.push(.Data(value)) }
+}
+
+/// Decodes the positional arguments.
+pub fn Context.args_as<T: Schema>(c: Context) -> T { Schema.decode(c.args) }
+
+/// Decodes the options.
+pub fn Context.options_as<T: Schema>(c: Context) -> T { Schema.decode(c.options) }
+
+/// Decodes the environment variables.
+pub fn Context.env_as<T: Schema>(c: Context) -> T { Schema.decode(c.env) }
+
+/// Decodes the global options.
+pub fn Context.globals_as<T: Schema>(c: Context) -> T { Schema.decode(c.globals) }
+
+/// Borrows a variable set by middleware or as a CLI default.
+pub fn Context.get(c: Context, key: str) -> Option<view Value> { c.vars.get_view(key) }
+
+/// Sets a variable for later middleware and the handler.
+pub fn Context.set(mut c: Context, key: str, move value: Value) { c.vars.put(key, value) }
+
+/// How a command runs.
+pub enum Handler {
+    /// The closure given to `serve` runs it.
+    Closure
+    /// A function without captures or effects.
+    Function(fn(mut Context) -> Outcome)
+    /// A generated command that calls an API operation.
+    Operation(Box<incur.openapi.Call>)
+    /// A generated command that calls a remote MCP tool.
+    RemoteTool(Box<incur.mcp_source.Call>)
+    /// Nothing: the command returns no data.
+    Nothing
+}
+
+/// A command definition.
+pub struct Command {
+    /// The handler.
+    pub run: Handler = Handler.Closure
+    /// Alternative names.
+    pub aliases: Vec<str> = []
+    /// Positional arguments, such as `incur.schema_of<Args>()`.
+    pub args: Option<Type> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// Whether the command changes or deletes state, shown in agent skills.
+    pub destructive: bool = false
+    /// Environment variables.
+    pub env: Option<Type> = .None
+    /// Examples: the arguments after the command name and an optional description.
+    pub examples: Vec<Example> = []
+    /// Default output format.
+    pub format: Option<Format> = .None
+    /// Guidance shown after examples.
+    pub hint: Option<str> = .None
+    /// MCP tool settings. `.None` hides the command from MCP.
+    pub mcp: Option<Tool> = Option.Some(Tool {})
+    /// Per-command middleware, which runs after CLI and group middleware.
+    pub middleware: Vec<fn(mut Context) -> Option<Error>> = []
+    /// Named options.
+    pub options: Option<Type> = .None
+    /// Output schema.
+    pub output: Option<Type> = .None
+    /// Output policy.
+    pub output_policy: Option<OutputPolicy> = .None
+    /// Renders the data for a person at a terminal, in place of the default format, or returns
+    /// `.None` to fall back to it. Agents, MCP clients, streams and explicit formats never see it.
+    pub render: Option<fn(Value) -> Option<str>> = .None
+    /// Alternative usage lines.
+    pub usage: Vec<Usage> = []
+}
+
+/// An example invocation.
+pub struct Example {
+    /// The arguments after the command name.
+    pub command: str = ""
+    /// What the example does.
+    pub description: Option<str> = .None
+}
+
+/// Returns an example.
+pub fn Example.new(command: str, description: str) -> Example { Example { command: command.clone(), description: .Some(description.clone()) } }
+
+/// An alternative usage line.
+pub struct Usage {
+    /// Argument names to show.
+    pub args: Vec<str> = []
+    /// Option names to show.
+    pub options: Vec<str> = []
+    /// Text before the command, such as `cat file |`.
+    pub prefix: Option<str> = .None
+    /// Text after the command.
+    pub suffix: Option<str> = .None
+}
+
+/// How a command appears as an MCP tool.
+pub struct Tool {
+    /// The tool name. Defaults to the command path joined with `_`.
+    pub name: Option<str> = .None
+    /// The tool description. Defaults to the command description.
+    pub description: Option<str> = .None
+    /// Usage guidance sent as `_meta.instructions`.
+    pub instructions: Option<str> = .None
+    /// The name of an app registered with `Cli.app`, which hosts render the results in.
+    pub app: Option<str> = .None
+    /// Behavior annotations.
+    pub annotations: Option<Annotations> = .None
+    /// Annotations as JSON, which generated commands forward from a remote tool. They take
+    /// precedence over `annotations`.
+    pub annotations_json: Option<Value> = .None
+    /// A human-readable title.
+    pub title: Option<str> = .None
+    /// Icons clients may show.
+    pub icons: Option<Vec<Icon>> = .None
+    /// Inputs MCP 2026-07-28 clients mirror into headers, for directly listed tools.
+    pub headers: Vec<ParamHeader> = []
+}
+
+/// Returns the annotations as MCP JSON.
+pub fn Tool.annotations_value(t: Tool) -> Option<Value> {
+    if t.annotations_json is .Some(value) { return .Some(value.clone()) }
+    if t.annotations is .Some(annotations) { .Some(annotations.to_value()) } else { .None }
+}
+
+/// MCP tool annotations that describe a tool's behavior to clients.
+pub struct Annotations {
+    /// A human-readable title.
+    pub title: Option<str> = .None
+    /// Whether the tool does not modify its environment.
+    pub read_only_hint: Option<bool> = .None
+    /// Whether the tool may perform destructive updates.
+    pub destructive_hint: Option<bool> = .None
+    /// Whether repeated calls with the same arguments have no additional effect.
+    pub idempotent_hint: Option<bool> = .None
+    /// Whether the tool may interact with external entities.
+    pub open_world_hint: Option<bool> = .None
+}
+
+/// Returns the annotations as MCP JSON, in declaration order.
+pub fn Annotations.to_value(a: Annotations) -> Value {
+    let out = Object.new()
+    out.put_str_if_some("title", a.title)
+    if a.read_only_hint is .Some(b) { out.put("readOnlyHint", .Bool(b)) }
+    if a.destructive_hint is .Some(b) { out.put("destructiveHint", .Bool(b)) }
+    if a.idempotent_hint is .Some(b) { out.put("idempotentHint", .Bool(b)) }
+    if a.open_world_hint is .Some(b) { out.put("openWorldHint", .Bool(b)) }
+    .Object(out)
+}
+
+/// The theme an icon suits.
+@derive(Copy, Eq)
+pub enum Theme { Light, Dark }
+
+/// An icon clients may show.
+pub struct Icon {
+    /// The icon URL, such as an `https:` or `data:` URI.
+    pub src: str
+    /// The MIME type, such as `image/png`.
+    pub mime_type: Option<str> = .None
+    /// The sizes the icon suits, such as `48x48` or `any`.
+    pub sizes: Option<Vec<str>> = .None
+    /// The theme the icon suits.
+    pub theme: Option<Theme> = .None
+}
+
+/// Returns the icon as MCP JSON.
+pub fn Icon.to_value(icon: Icon) -> Value {
+    let out = Object.new()
+    out.put_str("src", icon.src)
+    out.put_str_if_some("mimeType", icon.mime_type)
+    if icon.sizes is .Some(sizes) { out.put("sizes", Value.from_strs(sizes)) }
+    if icon.theme is .Some(theme) { out.put_str("theme", if theme == .Light { "light" } else { "dark" }) }
+    .Object(out)
+}
+
+/// An input MCP 2026-07-28 clients mirror into an `Mcp-Param-*` HTTP header.
+pub struct ParamHeader {
+    /// The argument or option name.
+    pub input: str
+    /// The header name after `Mcp-Param-`.
+    pub name: str
+}

@@ -1,0 +1,321 @@
+/// Markdown command manifests for `--llms`, `--llms-full` and agent skills.
+namespace incur.skill
+
+/// A command described in a manifest.
+pub struct CommandInfo {
+    /// The subcommand path. `.None` for the root command.
+    pub name: Option<str> = .None
+    /// Positional arguments.
+    pub args: Option<incur.Type> = .None
+    /// What the command does.
+    pub description: Option<str> = .None
+    /// Environment variables.
+    pub env: Option<incur.Type> = .None
+    /// Examples with full command lines after the CLI name.
+    pub examples: Vec<incur.Example> = []
+    /// Extra guidance.
+    pub hint: Option<str> = .None
+    /// Named options.
+    pub options: Option<incur.Type> = .None
+    /// Output schema.
+    pub output: Option<incur.Type> = .None
+}
+
+/// A command group's description, keyed by its path.
+pub struct Group {
+    /// The group path.
+    pub name: str
+    /// The description.
+    pub description: str
+}
+
+/// A skill file: its directory, description and Markdown content.
+pub struct File {
+    /// The skill name in the frontmatter.
+    pub name: str
+    /// The directory relative to the output root, empty for depth 0.
+    pub dir: str
+    /// The description in the frontmatter.
+    pub description: str
+    /// The `SKILL.md` content.
+    pub content: str
+}
+
+/// A skill listed in a discovery index.
+pub struct Discovered {
+    /// The skill name.
+    pub name: str
+    /// What the skill does.
+    pub description: str
+    /// The served `SKILL.md`.
+    pub content: str
+}
+
+/// Renders the compact manifest `--llms` prints.
+pub fn index(name: str, commands: [CommandInfo], description: Option<str>) -> str {
+    let out = "# $name"
+    if incur.non_empty(description) is .Some(text) { out.push("\n\n$text") }
+    out.push("\n\n| Command | Description |\n|---------|-------------|\n")
+    for command in commands { out.push("| `${signature(name, command)}` | ${command.description.clone() ?? ""} |\n") }
+    out.push("\nRun `$name --llms-full` for full manifest. Run `$name <command> --schema` for argument details.")
+    out
+}
+
+/// Returns a command line with placeholders for its arguments.
+priv fn signature(cli: str, command: CommandInfo) -> str {
+    let base = full_name(cli, command)
+    let .Some(args) = command.args else { return base }
+    let schema = args.json_schema()
+    let names: Vec<str> = []
+    for field in args.fields() {
+        let label = if property_type(schema, field.name) == "array" { "${field.name}..." } else { field.name.clone() }
+        names.push(if is_required(schema, field.name) { "<$label>" } else { "[$label]" })
+    }
+    "$base ${std.text.join(names, " ")}"
+}
+
+priv fn full_name(cli: str, command: CommandInfo) -> str {
+    if incur.non_empty(command.name) is .Some(name) { "$cli $name" } else { cli.clone() }
+}
+
+/// Returns the type a JSON Schema names, with `integer` as `number`.
+priv fn type_name(schema: incur.Value) -> str {
+    let name = schema.get_str("type") ?? "unknown"
+    if name == "integer" { "number" } else { name }
+}
+
+/// Returns the type name of an object schema's property.
+priv fn property_type(schema: incur.Value, name: str) -> str {
+    let .Some(properties) = schema.get_view("properties") else { return "unknown" }
+    if properties.get_view(name) is .Some(property) { type_name(property) } else { "unknown" }
+}
+
+priv fn is_required(schema: incur.Value, name: str) -> bool {
+    let .Some(required) = schema.get_view("required") else { return false }
+    let .Array(names) = required else { return false }
+    names.any { item => if item is .Str(text) { text == name } else { false } }
+}
+
+/// Renders the full manifest `--llms-full` prints.
+pub fn generate(name: str, commands: [CommandInfo], groups: [Group]) -> str {
+    let sections: Vec<str> = []
+    if groups.is_empty() {
+        for command in commands { sections.push(body(name, command, 1)) }
+        return std.text.join(sections, "\n\n")
+    }
+    sections.push("# $name")
+    let last: Option<str> = .None
+    for command in commands {
+        let segment = std.text.split(command.name.clone() ?? "", " ")[0].clone()
+        if last.is_none() || (last.clone() ?? "") != segment {
+            last = .Some(segment.clone())
+            if !segment.is_empty() {
+                let description = incur.non_empty(group_description(groups, segment))
+                sections.push(if description is .Some(text) { "## $name $segment\n\n$text" } else { "## $name $segment" })
+            }
+        }
+        sections.push(body(name, command, if segment.is_empty() { 2 } else { 3 }))
+    }
+    std.text.join(sections, "\n\n")
+}
+
+priv fn group_description(groups: [Group], name: str) -> Option<str> {
+    for group in groups {
+        if group.name == name { return .Some(group.description.clone()) }
+    }
+    .None
+}
+
+/// Renders a command's heading and sections.
+priv fn body(cli: str, command: CommandInfo, level: u64) -> str {
+    let out = "${std.text.repeat("#", level)} ${full_name(cli, command)}"
+    let sub = "\n\n${std.text.repeat("#", level + 1)}"
+    if incur.non_empty(command.description) is .Some(description) { out.push("\n\n$description") }
+
+    if command.args is .Some(args) {
+        let schema = args.json_schema()
+        let rows: Vec<str> = []
+        for field in args.fields() {
+            rows.push("| `${field.name}` | `${property_type(schema, field.name)}` | ${required_cell(schema, field.name)} | ${field.ty.description.clone() ?? ""} |")
+        }
+        out.push("$sub Arguments\n\n| Name | Type | Required | Description |\n|------|------|----------|-------------|\n${std.text.join(rows, "\n")}")
+    }
+
+    if command.env is .Some(env) {
+        let schema = env.json_schema()
+        let rows: Vec<str> = []
+        for field in env.fields() {
+            let cells = "`${property_type(schema, field.name)}` | ${required_cell(schema, field.name)} | ${default_cell(field.ty)}"
+            rows.push("| `${field.name}` | $cells | ${field.ty.description.clone() ?? ""} |")
+        }
+        out.push("$sub Environment Variables\n\n| Name | Type | Required | Default | Description |\n")
+        out.push("|------|------|----------|---------|-------------|\n${std.text.join(rows, "\n")}")
+    }
+
+    if command.options is .Some(options) {
+        let schema = options.json_schema()
+        let rows: Vec<str> = []
+        for field in options.fields() {
+            let note = if field.ty.deprecated { "**Deprecated.** " } else { "" }
+            let cells = "`${property_type(schema, field.name)}` | ${default_cell(field.ty)}"
+            rows.push("| `--${field.name}` | $cells | $note${field.ty.description.clone() ?? ""} |")
+        }
+        out.push("$sub Options\n\n| Flag | Type | Default | Description |\n|------|------|---------|-------------|\n${std.text.join(rows, "\n")}")
+    }
+
+    if command.output is .Some(output) {
+        let schema = output.json_schema()
+        let rows: Vec<str> = []
+        push_schema_rows(schema, "", mut rows)
+        out.push(if rows.is_empty() {
+            "$sub Output\n\nType: `${type_name(schema)}`"
+        } else {
+            "$sub Output\n\n| Field | Type | Required | Description |\n|-------|------|----------|-------------|\n${std.text.join(rows, "\n")}"
+        })
+    }
+
+    if !command.examples.is_empty() {
+        let lines: Vec<str> = []
+        for example in command.examples {
+            let comment = if incur.non_empty(example.description) is .Some(text) { "# $text\n" } else { "" }
+            lines.push("$comment$cli ${example.command}")
+        }
+        out.push("$sub Examples\n\n```sh\n${std.text.join(lines, "\n\n")}\n```")
+    }
+
+    if incur.non_empty(command.hint) is .Some(hint) { out.push("\n\n> $hint") }
+    out
+}
+
+priv fn required_cell(schema: incur.Value, name: str) -> str { if is_required(schema, name) { "yes" } else { "no" } }
+
+/// Returns a field's default as a table cell.
+priv fn default_cell(ty: incur.Type) -> str {
+    let .Some(value) = ty.json_schema().get_view("default") else { return "" }
+    let text = incur.json.to_text(value)
+    if text.is_empty() { "" } else { "`$text`" }
+}
+
+/// Adds a table row for each property of an object schema, with nested objects and the objects
+/// in arrays expanded after their own row.
+priv fn push_schema_rows(schema: incur.Value, prefix: str, mut rows: Vec<str>) {
+    if type_name(schema) != "object" { return }
+    let .Some(found) = schema.get_view("properties") else { return }
+    let .Object(properties) = found else { return }
+    for entry in properties.entries {
+        let name = "$prefix${entry.key}"
+        let kind = type_name(entry.value)
+        rows.push("| `$name` | `$kind` | ${required_cell(schema, entry.key)} | ${entry.value.get_str("description") ?? ""} |")
+        push_schema_rows(entry.value, "$name.", mut rows)
+        if kind == "array" && entry.value.get_view("items") is .Some(items) { push_schema_rows(items, "$name[].", mut rows) }
+    }
+}
+
+/// Splits commands into skill files grouped by their first `depth` path segments, sorted by
+/// directory. `depth` is a JavaScript number, applied as `slice(0, depth)`. The files show
+/// commands starting with `command`, which defaults to the CLI name, while skill names derive
+/// from `name`.
+pub fn split(name: str, commands: [CommandInfo], groups: [Group], depth: f64, command: Option<str> = .None) -> Vec<File> {
+    let program = command.clone() ?? name.clone()
+    if depth == 0.0 { return [render_file("", name, program, commands, groups, "", group_description(groups, name))] }
+    let buckets: Map<str, Vec<CommandInfo>> = Map.new()
+    for info in commands {
+        let key = if incur.non_empty(info.name) is .Some(path) { std.text.join(leading(path, depth), "-") } else { slugify(name) }
+        buckets.push_entry(key, info.clone())
+    }
+    let dirs = buckets.keys()
+    dirs.sort_by { a, b => incur.js.locale_compare(a, b) }
+    let files: Vec<File> = []
+    for dir in dirs {
+        let .Some(bucket) = buckets.get_view(dir) else { continue }
+        let prefix = std.text.join(leading(bucket[0].name.clone() ?? "", depth), " ")
+        files.push(render_file(dir, name, program, bucket.view_of(), groups, if prefix.is_empty() { "" } else { " $prefix" }, group_description(groups, prefix)))
+    }
+    files
+}
+
+/// Returns the first `depth` space-separated segments of a command path.
+priv fn leading(path: str, depth: f64) -> Vec<str> {
+    let segments = path.split(" ")
+    segments.truncate(incur.js.relative_index(depth, segments.len()))
+    segments
+}
+
+/// Renders a skill file. `suffix` follows the CLI name in the skill's title, and `command` in the
+/// command lines it shows.
+priv fn render_file(dir: str, cli: str, command: str, commands: [CommandInfo], groups: [Group], suffix: str, group: Option<str>) -> File {
+    let shown = "$command$suffix"
+    let usage = "Run `$shown --help` for usage details."
+    let summary = if group.is_some() || commands.len() != 1 { group.clone() } else { commands[0].description.clone() }
+    let description = if incur.non_empty(summary) is .Some(text) {
+        "${if text.ends_with(".") { text[..text.len() - 1] } else { text[..] }}. $usage"
+    } else {
+        usage
+    }
+    let name = slugify("$cli$suffix")
+    let frontmatter = incur.Object.new()
+    frontmatter.put_str("name", name)
+    frontmatter.put_str("description", description)
+    // The binary the commands run, such as `bunx` for `bunx @scope/cli`.
+    frontmatter.put_str("requires_bin", if command == cli { cli } else { command[..command.find(" ") ?? command.len()] })
+    frontmatter.put_str("command", shown)
+    let bodies: Vec<str> = []
+    for info in commands { bodies.push(body(command, info, 1)) }
+    let content = "---\n${incur.js.trim(incur.yaml.stringify_unfolded(.Object(frontmatter)))}\n---\n\n${std.text.join(bodies, "\n\n---\n\n")}"
+    File { name, dir: dir.clone(), description, content }
+}
+
+/// Converts text to a lowercase slug: letters, digits and single hyphens, without a hyphen at
+/// either end.
+pub fn slugify(text: str) -> str {
+    let out = ""
+    let gap = false
+    let lowered = incur.js.lower(text)
+    let bytes: [u8] = lowered
+    for b in bytes {
+        if b < 128 && incur.js.is_alphanumeric(b) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push_byte(b)
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+/// Computes the hash of the command structure that detects stale installed skills: the first 16
+/// hex digits of the SHA-256 of the commands as JSON.
+pub fn hash(commands: [CommandInfo]) -> str {
+    let items: Vec<incur.Value> = []
+    for command in commands {
+        let entry = incur.Object.new()
+        entry.put_str_if_some("name", command.name)
+        entry.put_str_if_some("description", command.description)
+        entry.put_str_if_some("hint", command.hint)
+        if command.args is .Some(ty) { entry.put("args", ty.json_schema()) }
+        if command.env is .Some(ty) { entry.put("env", ty.json_schema()) }
+        if command.options is .Some(ty) { entry.put("options", ty.json_schema()) }
+        if command.output is .Some(ty) { entry.put("output", ty.json_schema()) }
+        items.push(.Object(entry))
+    }
+    std.enc.hex_32(std.crypto.sha256(incur.json.stringify(.Array(items))))[..16].clone()
+}
+
+/// Returns the Agent Skills discovery index (v0.2.0) with each `SKILL.md` URL and digest.
+pub fn discovery(origin: str, skills: [Discovered]) -> incur.Value {
+    let items: Vec<incur.Value> = []
+    for skill in skills {
+        let entry = incur.Object.new()
+        entry.put_str("name", skill.name)
+        entry.put_str("type", "skill-md")
+        entry.put_str("description", skill.description)
+        entry.put_str("url", "$origin/.well-known/agent-skills/${skill.name}/SKILL.md")
+        entry.put_str("digest", "sha256:${std.enc.hex_32(std.crypto.sha256(skill.content))}")
+        items.push(.Object(entry))
+    }
+    let out = incur.Object.new()
+    out.put_str("$$schema", "https://schemas.agentskills.io/discovery/0.2.0/schema.json")
+    out.put("skills", .Array(items))
+    .Object(out)
+}

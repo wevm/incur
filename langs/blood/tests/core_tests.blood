@@ -1,0 +1,42 @@
+/// Contract tests for JavaScript number, string and JSON semantics. Expected values were
+/// produced by Node.js.
+namespace incur_tests.core
+
+test "numbers print as JavaScript prints them" {
+    let cases: Vec<(f64, str)> = [
+        (0.1, "0.1"), (1e21, "1e+21"), (123456789012345680000.0, "123456789012345680000"), (5e-324, "5e-324"),
+        (100.0, "100"), (1e-7, "1e-7"), (0.000001, "0.000001"), (-2.5, "-2.5"), (1.5e300, "1.5e+300"), (-0.0, "0"),
+        (1234.5678, "1234.5678"), (120.0, "120"), (0.05, "0.05"),
+    ]
+    for c in cases { assert incur.js.number_to_str(c.0) == c.1 }
+}
+
+test "strings convert as Number(string) does" {
+    assert incur.js.to_number(" 12 ") == 12.0
+    assert incur.js.to_number("0x1F") == 31.0
+    assert incur.js.to_number("5.") == 5.0
+    assert incur.js.to_number(".5e1") == 5.0
+    assert incur.js.to_number("") == 0.0
+    assert incur.js.to_number("1_0").is_nan()
+    assert incur.js.to_number(".").is_nan()
+    assert incur.js.to_number("0b").is_nan()
+}
+
+test "JSON round-trips with JavaScript key order" {
+    let v = incur.json.parse("{\"b\":1,\"2\":[1.50,null,\"\\u00e9\\n\"],\"1\":{},\"big\":12345678901234567890}")?
+    assert incur.json.stringify(v) == "{\"1\":{},\"2\":[1.5,null,\"é\\n\"],\"b\":1,\"big\":12345678901234567890}"
+}
+
+test "JSON errors read as V8 words them" {
+    let cases: Vec<(str, str)> = [
+        ("", "Unexpected end of JSON input"),
+        ("{a}", "Expected property name or '}' in JSON at position 1 (line 1 column 2)"),
+        ("[1,]", "Unexpected token ']', \"[1,]\" is not valid JSON"),
+        ("{\"a\":1} x", "Unexpected non-whitespace character after JSON at position 8 (line 1 column 9)"),
+        ("{\"aaaaaaaaaaaaaaa\": bad, \"c\": 1}", "Unexpected token 'b', ...\"aaaaaaa\": bad, \"c\": \"... is not valid JSON"),
+    ]
+    for c in cases {
+        let got = try { incur.json.stringify(incur.json.parse(c.0)?) } catch { e => e.message.clone() }
+        assert got == c.1
+    }
+}

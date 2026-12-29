@@ -1,0 +1,50 @@
+/// Serves one case of `langs/_differential` for `run.ts`, which sets the environment, the working
+/// directory and standard input. The first argument is the case as JSON and the rest its argv.
+namespace incur_tests.differential
+
+pub fn main() -> u8 needs { incur.Host } {
+    let argv: Vec<str> = []
+    while std.sys.Env.arg(argv.len()) is .Some(arg) { argv.push(arg) }
+    let given = incur.json.parse(argv[0]) ?? incur.Value.Null
+    let .Some(cli) = incur_tests.fixtures.create(given.get_str("cli") ?? "") else { return 2 }
+    provide { incur_tests.fixtures.Network, incur_tests.fixtures.Updates } {
+        if given.get_cloned("requests") is .Some(.Array(requests)) {
+            send(cli, requests)
+            return 0
+        }
+        cli.serve_with(incur.cli.Invocation {
+            argv: argv[1..].to_vec(), program: given.get_str("program"), tty: given.get_cloned("tty") is .Some(.Bool(true)),
+        }, { mut _c => incur.Outcome.none() })
+    }
+}
+
+/// Sends requests in order and writes each response as `run.ts` does. The header value `<session>`
+/// stands for the last session a response named.
+priv fn send(move cli: incur.Cli, requests: [incur.Value]) needs { incur.Host } {
+    let server = incur.Server.new(cli)
+    let session = ""
+    for r in requests {
+        let headers = incur.http.Headers {}
+        if r.get_cloned("headers") is .Some(.Object(given)) {
+            for e in given.entries {
+                let value = e.value.as_str() ?? ""
+                headers.set(e.key, if value == "<session>" { session.clone() } else { value.to_owned() })
+            }
+        }
+        let body: Option<str> = match r.get_cloned("body") {
+            .None => .None,
+            .Some(.Str(raw)) => .Some(raw),
+            .Some(value) => .Some(incur.json.stringify(value)),
+        }
+        // A request with a text body states its type, as JavaScript's `Request` does.
+        if body.is_some() && headers.get("content-type").is_none() { headers.set("content-type", "text/plain;charset=UTF-8") }
+        let path = r.get_str("url") ?? "/"
+        let url = if path.contains("://") { path } else { "http://localhost$path" }
+        let request = incur.http.Request { method: r.get_str("method") ?? "GET", url, headers, body }
+        let response = server.handle(request, { mut _c => incur.Outcome.none() })
+        if response.headers.get("mcp-session-id") is .Some(id) { session = id.to_owned() }
+        incur.cli.write("HTTP ${response.status}\n")
+        for h in response.headers.sorted() { incur.cli.write("${h.name}: ${if h.name == "mcp-session-id" { "<session>" } else { h.value.clone() }}\n") }
+        incur.cli.write("\n${response.body}\n")
+    }
+}

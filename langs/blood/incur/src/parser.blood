@@ -1,0 +1,432 @@
+/// Parses argv tokens and environment variables against schemas.
+///
+/// Failures are `UNKNOWN` errors for unknown flags and missing values, and `VALIDATION_ERROR`s for
+/// values the schemas refuse.
+namespace incur.parser
+
+/// Parsed positional arguments and options.
+pub struct Parsed {
+    /// Positional arguments.
+    pub args: incur.Value
+    /// Named options.
+    pub options: incur.Value
+}
+
+/// Which command receives the tokens `parse_globals` leaves, so it can pass their values through.
+pub enum Receiver {
+    /// No command: every unknown token passes through.
+    None
+    /// A command not known yet: the first unknown flag stops global parsing.
+    Unknown
+    /// A command with these options.
+    Known(Option<incur.Type>)
+}
+
+/// Parsed global options and the remaining tokens.
+pub struct Globals {
+    /// The global options.
+    pub values: incur.Value
+    /// Tokens that are not globals, in order.
+    pub rest: Vec<str>
+}
+
+/// Resolves option names and aliases of a schema.
+priv struct Names { fields: Vec<incur.Field> }
+
+priv fn names_of(ty: Option<incur.Type>) -> Names {
+    if ty is .Some(given) { Names { fields: given.fields().to_vec() } } else { Names { fields: [] } }
+}
+
+/// Resolves a short alias to its option name.
+priv fn Names.alias(n: Names, short: str) -> Option<str> {
+    for f in n.fields {
+        if f.alias is .Some(alias) && alias == short { return .Some(f.name.clone()) }
+    }
+    .None
+}
+
+/// Resolves a long option, accepting kebab-case for camelCase names.
+priv fn Names.long(n: Names, raw: str) -> Option<str> {
+    for f in n.fields {
+        let kebab = incur.js.to_kebab(f.name)
+        if kebab == raw && kebab != f.name { return .Some(f.name.clone()) }
+    }
+    for f in n.fields {
+        if f.name == raw { return .Some(f.name.clone()) }
+    }
+    .None
+}
+
+/// How a flag consumes tokens.
+@derive(Copy, Eq)
+priv enum Shape { Count, Boolean, Array, Value }
+
+priv fn Names.shape(n: Names, name: str) -> Shape {
+    for f in n.fields {
+        if f.name == name {
+            let ty = f.ty.unwrap()
+            if ty.count { return .Count }
+            return match ty.kind { .Boolean => .Boolean, .Array { .. } => .Array, _ => .Value }
+        }
+    }
+    .Value
+}
+
+/// Whether an option reads the next token as its value.
+priv fn Names.takes_value(n: Names, name: str) -> bool {
+    let shape = n.shape(name)
+    shape != .Count && shape != .Boolean
+}
+
+/// A `true` or `false` token after a boolean flag, which may be the flag's value.
+priv struct Candidate {
+    /// Index of the token among the positionals.
+    index: u64
+    /// The boolean option.
+    name: str
+    /// The token's value.
+    value: bool
+    /// The argv index of the flag.
+    flag: u64
+}
+
+/// Reads a token as a boolean when it is `true` or `false`.
+priv fn literal(argv: [str], i: u64) -> Option<bool> {
+    if i >= argv.len() { return .None }
+    match argv[i] { "true" => .Some(true), "false" => .Some(false), _ => .None }
+}
+
+/// Increments a counter option.
+priv fn increment(mut raw: incur.Object, name: str) {
+    let next: i64 = if raw.get_view(name) is .Some(current) && current is .Int(n) { n + 1 } else { 1 }
+    raw.put(name, .Int(next))
+}
+
+/// Sets an option value, collecting the values of array options.
+priv fn set(mut raw: incur.Object, names: Names, name: str, value: str) {
+    if names.shape(name) != .Array {
+        raw.put_str(name, value)
+        return
+    }
+    let items: Vec<incur.Value> = []
+    if raw.get_view(name) is .Some(current) && current is .Array(existing) { items = existing.clone() }
+    items.push(.Str(value.clone()))
+    raw.put(name, .Array(items))
+}
+
+/// Converts raw strings to their options' types before validation.
+priv fn coerce(raw: incur.Object, names: Names) -> incur.Object {
+    let out = incur.Object.new()
+    for entry in raw.entries { out.put(entry.key, entry.value.clone()) }
+    for f in names.fields {
+        if out.get_view(f.name) is .Some(value) && value is .Str(text) {
+            let converted: incur.Value = match f.ty.unwrap().kind {
+                .Number(_) | .Integer(_) => .Float(incur.js.to_number(text)),
+                .Boolean => .Bool(text == "true"),
+                _ => .Str(text.clone()),
+            }
+            out.put(f.name, converted)
+        }
+    }
+    out
+}
+
+/// The characters of a stacked alias such as `-abc`.
+priv fn shorts(token: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in token[1..].chars() {
+        let text = ""
+        std.text.push_char(mut text, c)
+        out.push(text)
+    }
+    out
+}
+
+priv fn refuse(message: str) fails { incur.Error } { fail incur.Error.new(message) }
+
+/// Validates an object against a schema.
+pub fn validate(ty: incur.Type, input: incur.Value) -> incur.Value fails { incur.Error } {
+    let v = incur.Validator {}
+    let parsed = v.parse(ty, .Some(input))
+    if v.issues.is_empty() { return parsed ?? incur.Value.empty_object() }
+    fail incur.Error.validation(v.issues, input)
+}
+
+/// Validates against an optional schema, which accepts nothing when it is missing.
+priv fn validate_if_some(ty: Option<incur.Type>, input: incur.Value) -> incur.Value fails { incur.Error } {
+    if ty is .Some(given) { validate(given, input)? } else { incur.Value.empty_object() }
+}
+
+/// Parses argv tokens against an argument schema and an option schema. `defaults` are config-file
+/// option defaults, which argv values replace.
+pub fn parse(argv: [str], args: Option<incur.Type>, options: Option<incur.Type>, defaults: Option<incur.Object> = .None) -> Parsed fails { incur.Error } {
+    let names = names_of(options)
+    let positionals: Vec<str> = []
+    let raw = incur.Object.new()
+    // `true`/`false` tokens after boolean flags stay positionals until the argument count is known.
+    let candidates: Vec<Candidate> = []
+    // The argv index of the last token that set each boolean option.
+    let last_boolean: Map<str, u64> = Map.new()
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let token = argv[i].clone()
+        if token == "--" {
+            for rest in argv[i + 1..] { positionals.push(rest.clone()) }
+            break
+        }
+        if token.starts_with("--no-") && token.len() > 5 {
+            let .Some(name) = names.long(token[5..]) else { fail incur.Error.new("Unknown flag: $token") }
+            raw.put(name, .Bool(false))
+            last_boolean.insert(name, i)
+            i += 1
+        } else if token.starts_with("--") {
+            let body = token[2..].clone()
+            if (try body.find("=")).ok() is .Some(eq) {
+                let key = body[..eq].clone()
+                let .Some(name) = names.long(key) else { fail incur.Error.new("Unknown flag: --$key") }
+                set(mut raw, names, name, body[eq + 1..])
+                if names.shape(name) == .Boolean { last_boolean.insert(name, i) }
+                i += 1
+                continue
+            }
+            let .Some(name) = names.long(body) else { fail incur.Error.new("Unknown flag: $token") }
+            match names.shape(name) {
+                .Count => increment(mut raw, name),
+                .Boolean => {
+                    raw.put(name, .Bool(true))
+                    last_boolean.insert(name.clone(), i)
+                    if literal(argv, i + 1) is .Some(value) {
+                        candidates.push(Candidate { index: positionals.len(), name, value, flag: i })
+                        positionals.push(argv[i + 1].clone())
+                        i += 1
+                    }
+                }
+                _ => {
+                    if i + 1 >= argv.len() { refuse("Missing value for flag: $token")? }
+                    set(mut raw, names, name, argv[i + 1])
+                    i += 1
+                }
+            }
+            i += 1
+        } else if token.len() >= 2 && token.starts_with("-") {
+            let stack = shorts(token)
+            let flag = i
+            for at in 0..stack.len() {
+                let short = stack[at].clone()
+                let last = at + 1 == stack.len()
+                let .Some(name) = names.alias(short) else { fail incur.Error.new("Unknown flag: -$short") }
+                match names.shape(name) {
+                    .Count => increment(mut raw, name),
+                    .Boolean => {
+                        raw.put(name, .Bool(true))
+                        last_boolean.insert(name.clone(), flag)
+                        if last && literal(argv, flag + 1) is .Some(value) {
+                            candidates.push(Candidate { index: positionals.len(), name, value, flag })
+                            positionals.push(argv[flag + 1].clone())
+                            i += 1
+                        }
+                    }
+                    _ => {
+                        if !last { refuse("Non-boolean flag -$short must be last in a stacked alias")? }
+                        if flag + 1 >= argv.len() { refuse("Missing value for flag: -$short")? }
+                        set(mut raw, names, name, argv[flag + 1])
+                        i += 1
+                    }
+                }
+            }
+            i += 1
+        } else {
+            positionals.push(token)
+            i += 1
+        }
+    }
+
+    // A spaced `true`/`false` after a boolean flag is its value only when no positional slot is
+    // left for it, earliest first. A later assignment of the same flag still wins.
+    let fields: Vec<incur.Field> = names_of(args).fields
+    let variadic = !fields.is_empty() && fields[fields.len() - 1].ty.is_array()
+    let consumed: Vec<u64> = []
+    if !variadic {
+        for c in candidates {
+            if positionals.len() - consumed.len() <= fields.len() { break }
+            consumed.push(c.index)
+            if last_boolean.lookup(c.name) == .Some(c.flag) { raw.put(c.name, .Bool(c.value)) }
+        }
+    }
+    let kept: Vec<str> = []
+    for j in 0..positionals.len() {
+        if !consumed.contains(j) { kept.push(positionals[j].clone()) }
+    }
+
+    // Positionals fill arguments in order; a final array argument collects the rest.
+    let raw_args = incur.Object.new()
+    for j in 0..fields.len() {
+        if fields[j].ty.is_array() {
+            if j + 1 != fields.len() { refuse("Variadic arg \"${fields[j].name}\" must be the last key in the args schema")? }
+            if j < kept.len() { raw_args.put(fields[j].name, incur.Value.from_strs(kept.view_of()[j..])) }
+        } else if j < kept.len() {
+            raw_args.put_str(fields[j].name, kept[j])
+        }
+    }
+    if !variadic && kept.len() > fields.len() { refuse("Unexpected argument: ${kept[fields.len()]}")? }
+    let parsed_args = validate_if_some(args, .Object(raw_args))?
+
+    let merged = if defaults is .Some(given) { rename_defaults(given, names)? } else { incur.Object.new() }
+    for entry in coerce(raw, names).entries { merged.put(entry.key, entry.value.clone()) }
+    Parsed { args: parsed_args, options: validate_if_some(options, .Object(merged))? }
+}
+
+/// Resolves the keys of a config section to option names.
+priv fn rename_defaults(defaults: incur.Object, names: Names) -> incur.Object fails { incur.Error } {
+    let out = incur.Object.new()
+    for entry in defaults.entries {
+        let .Some(name) = names.long(entry.key) else { fail incur.Error.new("Unknown config option: ${entry.key}") }
+        out.put(name, entry.value.clone())
+    }
+    out
+}
+
+/// Parses a config section on its own: normalizes its keys as `parse` does and validates only the
+/// options it sets.
+pub fn parse_defaults(defaults: incur.Object, options: Option<incur.Type>) -> incur.Value fails { incur.Error } {
+    let names = names_of(options)
+    validate_passed(names, rename_defaults(defaults, names)?)?
+}
+
+/// Coerces and validates the globals passed in argv against their fields only, so missing required
+/// globals are not an error.
+pub fn parse_passed_globals(ty: incur.Type, raw: incur.Object) -> incur.Value fails { incur.Error } {
+    let names = names_of(.Some(ty.clone()))
+    validate_passed(names, coerce(raw, names))?
+}
+
+/// Validates values against only their fields, in input order.
+priv fn validate_passed(names: Names, input: incur.Object) -> incur.Value fails { incur.Error } {
+    let fields: Vec<incur.Field> = []
+    for entry in input.entries {
+        for f in names.fields {
+            if f.name == entry.key { fields.push(f.clone()) }
+        }
+    }
+    validate(incur.Type.object(fields), .Object(input.clone()))?
+}
+
+/// Parses environment variables against a schema.
+pub fn parse_env(ty: Option<incur.Type>) -> incur.Value needs { std.sys.Env } fails { incur.Error } {
+    let .Some(given) = ty else { return incur.Value.empty_object() }
+    let raw = incur.Object.new()
+    for f in given.fields() {
+        if std.sys.Env.var(f.name) is .Some(value) {
+            let converted: incur.Value = match f.ty.unwrap().kind {
+                .Number(_) | .Integer(_) => .Float(incur.js.to_number(value)),
+                .Boolean => .Bool(value == "true" || value == "1"),
+                _ => .Str(value),
+            }
+            raw.put(f.name, converted)
+        }
+    }
+    validate(given, .Object(raw))?
+}
+
+/// Parses known global options, passing other tokens through in order. `check` validates the
+/// parsed values.
+pub fn parse_globals(argv: [str], ty: incur.Type, receiver: Receiver = .None, check: bool = false) -> Globals fails { incur.Error } {
+    let names = names_of(.Some(ty.clone()))
+    let command = if receiver is .Known(options) { names_of(options) } else { Names { fields: [] } }
+    let stops = !(receiver is .None)
+    let rest: Vec<str> = []
+    let raw = incur.Object.new()
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let token = argv[i].clone()
+        if token == "--" || stops && is_unknown_flag(token, names, command) {
+            for left in argv[i..] { rest.push(left.clone()) }
+            break
+        }
+        if token.starts_with("--no-") && token.len() > 5 {
+            if names.long(token[5..]) is .Some(name) { raw.put(name, .Bool(false)) } else { rest.push(token) }
+            i += 1
+        } else if token.starts_with("--") {
+            let body = token[2..].clone()
+            i += 1
+            if (try body.find("=")).ok() is .Some(eq) {
+                if names.long(body[..eq]) is .Some(name) { set(mut raw, names, name, body[eq + 1..]) } else { rest.push(token) }
+            } else if names.long(body) is .Some(name) {
+                match names.shape(name) {
+                    .Count => increment(mut raw, name),
+                    .Boolean => raw.put(name, .Bool(true)),
+                    _ => {
+                        if i >= argv.len() { refuse("Missing value for flag: $token")? }
+                        set(mut raw, names, name, argv[i])
+                        i += 1
+                    }
+                }
+            } else {
+                rest.push(token)
+                if command.long(body) is .Some(name) && command.takes_value(name) && i < argv.len() {
+                    rest.push(argv[i].clone())
+                    i += 1
+                }
+            }
+        } else if token.len() >= 2 && token.starts_with("-") {
+            let stack = shorts(token)
+            let known = true
+            for short in stack { known = known && (names.alias(short).is_some() || command.alias(short).is_some()) }
+            if !known {
+                rest.push(token)
+                i += 1
+                continue
+            }
+            let passed = ""
+            let passed_value: Option<str> = .None
+            for at in 0..stack.len() {
+                let short = stack[at].clone()
+                let last = at + 1 == stack.len()
+                let .Some(name) = names.alias(short) else {
+                    passed.push(short)
+                    if command.takes_value(command.alias(short) ?? "") {
+                        if !last { refuse("Non-boolean flag -$short must be last in a stacked alias")? }
+                        if i + 1 < argv.len() {
+                            passed_value = .Some(argv[i + 1].clone())
+                            i += 1
+                        }
+                    }
+                    continue
+                }
+                match names.shape(name) {
+                    .Count => increment(mut raw, name),
+                    .Boolean => raw.put(name, .Bool(true)),
+                    _ => {
+                        if !last { refuse("Non-boolean flag -$short must be last in a stacked alias")? }
+                        if i + 1 >= argv.len() { refuse("Missing value for flag: -$short")? }
+                        set(mut raw, names, name, argv[i + 1])
+                        i += 1
+                    }
+                }
+            }
+            if !passed.is_empty() { rest.push("-$passed") }
+            if passed_value is .Some(value) { rest.push(value.clone()) }
+            i += 1
+        } else {
+            rest.push(token)
+            i += 1
+        }
+    }
+    let values: incur.Value = if check { validate(ty, .Object(coerce(raw, names)))? } else { .Object(raw) }
+    Globals { values, rest }
+}
+
+/// Whether a flag that may read the next token is neither a global nor a command option.
+priv fn is_unknown_flag(token: str, globals: Names, command: Names) -> bool {
+    if token.starts_with("--") {
+        if token.starts_with("--no-") || token.contains("=") { return false }
+        return globals.long(token[2..]).is_none() && command.long(token[2..]).is_none()
+    }
+    if token.len() < 2 || !token.starts_with("-") { return false }
+    for short in shorts(token) {
+        if globals.alias(short).is_none() && command.alias(short).is_none() { return true }
+    }
+    false
+}

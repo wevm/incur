@@ -1,0 +1,309 @@
+/// Self-updates for `--update` and update notices.
+///
+/// Updates resolve through `incur.Updater` where the settings ask for it, else through the npm
+/// package that contains the program: the registry's `latest` dist-tag and a global install with
+/// the detected package manager. The latest version is cached under
+/// `$XDG_CACHE_HOME/incur/updates/` and refreshed at most once per interval by running the
+/// program again, detached, with `CHECK_FLAG`.
+namespace incur.update
+
+/// The hidden flag of the detached refresh.
+pub const CHECK_FLAG: str = "--incur-update-check"
+
+/// The default minimum time between checks: one day, in milliseconds.
+priv const DEFAULT_INTERVAL: f64 = 86400000.0
+
+/// The `accept` header npm sends for abbreviated package metadata.
+priv const ACCEPT: str = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"
+
+/// A semantic version, with its prerelease in group 4.
+priv const VERSION: str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+
+/// A package name that is safe in an install command.
+priv const PACKAGE_NAME: str = r"^(?:@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$"
+
+/// Where updates come from.
+priv struct Provider {
+    /// Whether a latest-version check is configured or inferred.
+    can_check: bool
+    /// Whether an installer is configured or inferred.
+    can_install: bool
+    current: Option<str>
+    /// The cache key and displayed name.
+    name: str
+    package: Option<str>
+}
+
+/// Resolves the update settings and the package containing the program.
+priv fn provider(name: str, update: incur.Update, version: Option<str>, program: Option<str>) -> Option<Provider> needs { std.sys.Fs } {
+    let executing = resolve_package(name, program)
+    let package = update.package.clone()
+    let current = version.clone()
+    if executing is .Some(found) {
+        if package.is_none() { package = .Some(found.name.clone()) }
+        if current.is_none() { current = .Some(found.version.clone()) }
+    }
+    if package is .Some(p) && !matches(PACKAGE_NAME, p) { return .None }
+    .Some(Provider {
+        can_check: update.custom_check || package.is_some(),
+        can_install: update.custom_install || package.is_some(),
+        current,
+        name: package.clone() ?? name.clone(),
+        package,
+    })
+}
+
+/// An npm package.
+priv struct Package { name: str, version: str }
+
+/// Finds the `package.json` above the program that provides the CLI.
+priv fn resolve_package(name: str, program: Option<str>) -> Option<Package> needs { std.sys.Fs } {
+    let .Some(invoked) = program else { return .None }
+    let .Some(dir) = incur.pm.real_path(invoked) else { return .None }
+    while std.path.parent_view(dir) is .Some(parent) {
+        dir = parent.to_owned()
+        let .Some(metadata) = read_json(std.path.join(dir, "package.json")) else { continue }
+        let .Some(package) = metadata.get_str("name") else { continue }
+        let .Some(version) = metadata.get_str("version") else { continue }
+        if provides_cli(metadata, package, name) { return .Some(Package { name: package, version }) }
+    }
+    .None
+}
+
+/// Whether package metadata provides the CLI: by package name, a `bin` entry, or a string `bin`
+/// with a matching unscoped name.
+priv fn provides_cli(metadata: incur.Value, package: str, name: str) -> bool {
+    if package == name { return true }
+    let .Some(bin) = metadata.get_view("bin") else { return false }
+    match bin {
+        .Object(entries) => entries.contains(name),
+        .Str(_) => (std.path.file_name(package) ?? "") == name,
+        _ => false,
+    }
+}
+
+/// Reads a text file, replacing invalid UTF-8, or returns `.None` when it cannot be read.
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads a JSON file, or returns `.None` when it is missing or invalid.
+pub fn read_json(path: str) -> Option<incur.Value> needs { std.sys.Fs } {
+    let .Some(text) = read_file(path) else { return .None }
+    try { .Some(incur.json.parse(text)?) } catch { incur.json.SyntaxError { .. } => .None }
+}
+
+/// Writes a file, creating its directory. An existing file keeps its mode, and a symlink its
+/// target.
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    // `Fs.write` would create the file with mode 0600 and replace a symlink.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Whether the whole of `text` matches an anchored pattern.
+priv fn matches(pattern: str, text: str) -> bool {
+    regex.is_match(regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { regex.Refused { .. } => return false }, text)
+}
+
+/// Returns the cache file of a provider.
+priv fn cache_path(key: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".cache")
+    std.path.join(root, "incur/updates/${encode_component(key)}.json")
+}
+
+/// Encodes text as `encodeURIComponent` does, which keeps a few characters `std.url` escapes.
+priv fn encode_component(text: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, text)
+    for kept in [("%21", "!"), ("%27", "'"), ("%28", "("), ("%29", ")"), ("%2A", "*")] { out = out.replace(kept.0, kept.1) }
+    out
+}
+
+/// Cached update metadata.
+priv struct Cache { checked_at: f64, latest: Option<str> }
+
+/// Reads the cache, or returns `.None` when it is missing or malformed.
+priv fn read_cache(path: str) -> Option<Cache> needs { std.sys.Fs } {
+    let .Some(value) = read_json(path) else { return .None }
+    let .Some(checked) = value.get_view("checkedAt") else { return .None }
+    let .Some(checked_at) = checked.as_f64() else { return .None }
+    let latest = value.get_str("latest")
+    if latest.is_none() && value.get_view("latest").is_some() { return .None }
+    .Some(Cache { checked_at, latest: incur.non_empty(latest) })
+}
+
+/// Records a check at `now`, in milliseconds since the epoch.
+priv fn write_cache(path: str, now: i64, latest: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = incur.Object.new()
+    out.put("checkedAt", .Int(now))
+    out.put_str_if_some("latest", latest)
+    write_file(path, "${incur.json.stringify(.Object(out))}\n")?
+}
+
+/// The time in milliseconds since the epoch, as `Date.now()` returns it.
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// Whether the environment turns update notices off.
+priv fn disabled() -> bool needs { std.sys.Env } {
+    let ci = std.sys.Env.var("CI") ?? ""
+    std.sys.Env.var_non_empty("NO_UPDATE_NOTIFIER").is_some()
+        || (std.sys.Env.var("npm_config_update_notifier") ?? "") == "false"
+        || !ci.is_empty() && ci != "false"
+}
+
+/// An available update.
+pub struct Available {
+    /// The package or CLI name.
+    pub name: str
+    /// The current version.
+    pub current: str
+    /// The latest version.
+    pub latest: str
+}
+
+/// Returns the cached available update, or `.None`, and starts a detached refresh when the cache
+/// is older than the interval.
+pub fn notice(name: str, update: incur.Update, version: Option<str>, program: Option<str>) -> Option<Available>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if disabled() { return .None }
+    let .Some(p) = provider(name, update, version, program) else { return .None }
+    if !p.can_check { return .None }
+    let .Some(current) = incur.non_empty(p.current) else { return .None }
+    let file = cache_path(p.name)
+    let cached = read_cache(file)
+    let latest = if cached is .Some(c) { c.latest.clone() } else { Option<str>.None }
+    let now = now_ms()
+    let due = if cached is .Some(c) { now.to_f64() - c.checked_at >= std.num.max(0.0, update.interval ?? DEFAULT_INTERVAL) } else { true }
+    if due && program is .Some(invoked) {
+        // A notice never fails the command, so a refresh that cannot start waits for the next run.
+        let _ = try schedule_refresh(invoked, file, now, latest)
+    }
+    let .Some(newest) = latest else { return .None }
+    if is_newer(newest, current) { .Some(Available { name: p.name.clone(), current, latest: newest }) } else { .None }
+}
+
+/// Marks the check in the cache and runs the program again, in its own session, to refresh it.
+priv fn schedule_refresh(program: str, file: str, now: i64, latest: Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    write_cache(file, now, latest)?
+    let command = std.sys.command(program)
+    command.args = [CHECK_FLAG]
+    command.env = .Some(incur.pm.child_env())
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    })?
+    // Only Windows can refuse to let go of a child. It then ends with this process.
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: held, .. }) => held.abort(),
+    }
+}
+
+/// Refreshes the cached latest version. This is the detached check, so failures are silent.
+pub fn refresh(name: str, update: incur.Update, version: Option<str>, program: Option<str>)
+    needs { incur.Fetch, incur.Updater, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(p) = provider(name, update, version, program) else { return }
+    if !p.can_check { return }
+    let .Some(current) = incur.non_empty(p.current) else { return }
+    let latest = if update.custom_check {
+        let context = incur.UpdateContext { name: name.clone(), current: .Some(current), package: p.package.clone() }
+        incur.Updater.check(context) catch { incur.Error { .. } => Option<str>.None }
+    } else {
+        fetch_latest(p.name)
+    }
+    let .Some(found) = latest else { return }
+    if Version.parse(found).is_none() { return }
+    let _ = try write_cache(cache_path(p.name), now_ms(), .Some(found))
+}
+
+/// Returns the `latest` dist-tag of a package from the npm registry.
+priv fn fetch_latest(package: str) -> Option<str> needs { incur.Fetch, std.sys.Env } {
+    let registry = std.sys.Env.var_non_empty("npm_config_registry") ?? "https://registry.npmjs.org"
+    if !registry.ends_with("/") { registry.push("/") }
+    let url = std.url.resolve(registry, encode_component(package)) catch { std.Malformed { .. } => return .None }
+    let request = incur.http.Request { url: url.href(), headers: incur.http.Headers.from_pairs([("accept", ACCEPT)]) }
+    let response = incur.Fetch.send(request) catch { incur.FetchFailed {} => return .None }
+    if !response.is_ok() { return .None }
+    let metadata = incur.json.parse(response.body) catch { incur.json.SyntaxError { .. } => return .None }
+    if metadata.get_view("dist-tags") is .Some(tags) { tags.get_str("latest") } else { .None }
+}
+
+/// The result of an installation.
+pub struct Installed {
+    /// The package or CLI name.
+    pub name: str
+    /// The package-manager command that ran, if one did.
+    pub command: Option<str> = .None
+    /// Whether installation finishes after this process exits.
+    pub deferred: bool = false
+}
+
+/// Installs the latest version.
+pub fn install(name: str, update: incur.Update, version: Option<str>, program: Option<str>) -> Installed
+    needs { incur.Updater, std.sys.Env, std.sys.Fs, std.sys.Process } fails { incur.Error } {
+    let missing = "No update installer is configured for '$name'."
+    let .Some(p) = provider(name, update, version, program) else { fail incur.Error.new(missing) }
+    if !p.can_install { fail incur.Error.new(missing) }
+    if update.custom_install {
+        let latest = if read_cache(cache_path(p.name)) is .Some(c) { c.latest.clone() } else { Option<str>.None }
+        incur.Updater.install(incur.UpdateContext { name: name.clone(), current: incur.non_empty(p.current), latest, package: p.package.clone() })?
+        return Installed { name: p.name.clone(), deferred: update.deferred }
+    }
+    let argv = incur.pm.global_install(p.name, program)
+    let _ = incur.pm.exec(argv)?
+    Installed { name: p.name.clone(), command: .Some(std.text.join(argv, " ")), deferred: update.deferred }
+}
+
+/// A parsed semantic version, without its build metadata.
+priv struct Version { core: Vec<str>, prerelease: Vec<str> }
+
+/// Parses a semantic version.
+priv fn Version.parse(text: str) -> Option<Version> {
+    let matcher = regex.Matcher.compile(VERSION, regex.CompileOptions {}) catch { regex.Refused { .. } => return .None }
+    let .Some(found) = matcher.captures(text) else { return .None }
+    let prerelease: Vec<str> = if found.text(text, 4) is .Some(ids) { ids.split(".") } else { [] }
+    for id in prerelease {
+        if is_number(id) && id.len() > 1 && id.starts_with("0") { return .None }
+    }
+    .Some(Version { core: [found.text(text, i) ?? "" for i in 1..4], prerelease })
+}
+
+priv fn is_number(text: str) -> bool { text.skip_bytes(0, { b => incur.js.is_digit(b) }) == text.len() }
+
+/// Orders digit strings without leading zeros by value, however large.
+priv fn compare_numbers(a: str, b: str) -> Ordering { if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) } }
+
+/// Orders prerelease identifiers. Numbers come before text.
+priv fn compare_identifiers(a: str, b: str) -> Ordering {
+    match (is_number(a), is_number(b)) {
+        (true, true) => compare_numbers(a, b),
+        (true, false) => .Less,
+        (false, true) => .Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+/// Whether `candidate` is a newer semantic version than `current`.
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let .Some(c) = Version.parse(candidate) else { return false }
+    let .Some(v) = Version.parse(current) else { return false }
+    for i in 0..3 {
+        let order = compare_numbers(c.core[i], v.core[i])
+        if order != .Equal { return order == .Greater }
+    }
+    // A release is newer than its prereleases.
+    if c.prerelease.is_empty() || v.prerelease.is_empty() { return c.prerelease.is_empty() && !v.prerelease.is_empty() }
+    for i in 0..std.num.min(c.prerelease.len(), v.prerelease.len()) {
+        let order = compare_identifiers(c.prerelease[i], v.prerelease[i])
+        if order != .Equal { return order == .Greater }
+    }
+    c.prerelease.len() > v.prerelease.len()
+}

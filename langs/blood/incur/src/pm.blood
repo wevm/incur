@@ -1,0 +1,76 @@
+/// Package managers: which one launched the CLI, its runner, and running its commands.
+namespace incur.pm
+
+/// A package manager.
+@derive(Copy, Eq)
+pub enum Manager { Npm, Pnpm, Bun }
+
+/// Detects the package manager from `npm_config_user_agent`, `npm_execpath` and the path the CLI
+/// was invoked as.
+pub fn detect(program: Option<str>) -> Manager needs { std.sys.Env, std.sys.Fs } {
+    let agent = std.sys.Env.var("npm_config_user_agent") ?? ""
+    if agent.contains("pnpm") { return .Pnpm }
+    if agent.contains("bun") { return .Bun }
+    if agent.starts_with("npm/") { return .Npm }
+    let exec_path = std.sys.Env.var("npm_execpath") ?? ""
+    if exec_path.contains("pnpm") { return .Pnpm }
+    if exec_path.contains("bun") { return .Bun }
+    if exec_path.contains("npm") { return .Npm }
+    let .Some(invoked) = program else { return .Npm }
+    let entry = real_path(invoked) ?? invoked.clone()
+    if entry.contains("/.pnpm/") { return .Pnpm }
+    if entry.contains("/.bun/") { return .Bun }
+    .Npm
+}
+
+/// Returns the package runner: `npx`, `pnpx` or `bunx`.
+pub fn runner(program: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    match detect(program) { .Npm => "npx", .Pnpm => "pnpx", .Bun => "bunx" }
+}
+
+/// Returns the command that installs a package globally with the detected package manager.
+pub fn global_install(name: str, program: Option<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let latest = "$name@latest"
+    match detect(program) {
+        .Npm => ["npm", "install", "--global", latest],
+        .Pnpm => ["pnpm", "add", "--global", latest],
+        .Bun => ["bun", "add", "--global", latest],
+    }
+}
+
+/// Resolves a path through symlinks, or returns `.None` when nothing stands there.
+pub fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    // `resolve` accepts missing trailing components, which `realpath` does not.
+    let real = std.sys.Fs.resolve(path) ?? ""
+    if !real.is_empty() && (std.sys.Fs.exists(real) ?? false) { .Some(real) } else { .None }
+}
+
+/// Runs a command found on `PATH`, waits for it and returns its standard output. A failure
+/// reports its trimmed standard error, else its trimmed standard output, else the message Node's
+/// `execFile` gives.
+///
+/// On Windows, only `.exe` and `.com` files start. The `.cmd` scripts of npm and pnpm do not.
+pub fn exec(argv: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { incur.Error } {
+    let name = argv[0].clone()
+    // Resolved here because the process layer searches the PATH of the real environment.
+    let .Some(path) = std.sys.which(name, .BinaryOnly) else { fail incur.Error.new("spawn $name ENOENT") }
+    let command = std.sys.command(path)
+    command.args = argv[1..].to_vec()
+    command.env = .Some(child_env())
+    let output = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = match kind { .NotFound => "ENOENT", .Denied => "EACCES", _ => kind.message() }
+            fail incur.Error.new("spawn $name $reason")
+        }
+    }
+    if output.status == .Code(0) { return output.stdout }
+    let stderr = incur.js.trim(output.stderr).to_owned()
+    if !stderr.is_empty() { fail incur.Error.new(stderr) }
+    let stdout = incur.js.trim(output.stdout).to_owned()
+    if !stdout.is_empty() { fail incur.Error.new(stdout) }
+    fail incur.Error.new("Command failed: ${std.text.join(argv.to_vec(), " ")}\n${output.stderr}")
+}
+
+/// The environment as `NAME=value` entries for a child process. Entries that are not UTF-8 are
+/// left out.
+pub fn child_env() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }

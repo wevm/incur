@@ -1,0 +1,217 @@
+/// Output filtering with `--filter-output` key paths such as `foo,bar.baz,a[0,3]`.
+namespace incur.filter
+
+/// One step of a filter path.
+pub enum Segment {
+    /// An object key.
+    Key(str)
+    /// An array slice from `start` (inclusive) to `end` (exclusive).
+    Slice { start: f64, end: f64 }
+}
+
+/// Parses a filter expression into paths. Fails with an `UNKNOWN` error when a `[` has no
+/// closing `]`.
+pub fn parse(expression: str) -> Vec<Vec<Segment>> fails { incur.Error } {
+    let paths: Vec<Vec<Segment>> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    // Commas inside brackets belong to a slice.
+    for i in 0..expression.len() {
+        match expression.byte(i) {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ',' if depth == 0 => {
+                paths.push(parse_path(expression[start..i])?)
+                start = i + 1
+            }
+            _ => {}
+        }
+    }
+    if start < expression.len() { paths.push(parse_path(expression[start..])?) }
+    paths
+}
+
+priv fn parse_path(token: str) -> Vec<Segment> fails { incur.Error } {
+    let path: Vec<Segment> = []
+    let at: u64 = 0
+    while at < token.len() {
+        let open = token.find_from("[", at) ?? token.len()
+        for part in token[at..open].clone().split(".") {
+            if !part.is_empty() { path.push(.Key(part.clone())) }
+        }
+        if open == token.len() { break }
+        let close = token.find_from("]", open) catch { NotFound => fail incur.Error.new("Unclosed bracket in filter expression: \"$token\"") }
+        let bounds = token[open + 1..close].clone().split(",")
+        let end = if bounds.len() > 1 { incur.js.to_number(bounds[1]) } else { std.f64.NAN }
+        path.push(.Slice { start: incur.js.to_number(bounds[0]), end })
+        at = if token[close + 1..].starts_with(".") { close + 2 } else { close + 1 }
+    }
+    path
+}
+
+/// Selects the paths from the data. Returns `.None` where JavaScript returns `undefined`.
+pub fn apply(data: incur.Value, paths: [Vec<Segment>]) -> Option<incur.Value> {
+    if paths.is_empty() { return .Some(data.clone()) }
+    let g = Graph {}
+    let root = g.add(data)
+    let .Some(found) = g.select(root, paths) else { return .None }
+    .Some(incur.json.normalize(g.value(found)))
+}
+
+@derive(Copy, Eq)
+priv enum Shape { Leaf, Array, Object }
+
+/// A JavaScript value whose children are positions in `Graph.nodes`.
+priv struct Node {
+    shape: Shape
+    /// The value of a leaf.
+    leaf: incur.Value = incur.Value.Null
+    /// The keys of an object, one for each child.
+    keys: Vec<str> = []
+    children: Vec<u64> = []
+}
+
+/// Values that refer to each other as JavaScript objects do. A filtered result shares nodes with
+/// the data, so a path that writes into an earlier path's result also changes the data later
+/// paths read.
+priv struct Graph { nodes: Vec<Node> = [] }
+
+priv fn Graph.push(mut g: Graph, move node: Node) -> u64 {
+    g.nodes.push(node)
+    g.nodes.len() - 1
+}
+
+/// Adds a value with everything it holds.
+priv fn Graph.add(mut g: Graph, value: incur.Value) -> u64 {
+    let node = Node { shape: .Leaf }
+    match value {
+        .Array(items) => {
+            node.shape = .Array
+            for item in items { node.children.push(g.add(item)) }
+        }
+        .Object(object) => {
+            node.shape = .Object
+            for entry in object.entries {
+                node.keys.push(entry.key.clone())
+                node.children.push(g.add(entry.value))
+            }
+        }
+        _ => node.leaf = value.clone(),
+    }
+    g.push(move node)
+}
+
+priv fn Graph.value(g: Graph, id: u64) -> incur.Value {
+    let node = g.nodes[id]
+    match node.shape {
+        .Leaf => node.leaf.clone(),
+        .Array => .Array([g.value(child) for child in node.children]),
+        .Object => .Object(incur.Object { entries: [incur.Property { key: node.keys[i].clone(), value: g.value(node.children[i]) } for i in 0..node.keys.len()] }),
+    }
+}
+
+/// Applies the paths to a node, and to each item of an array.
+priv fn Graph.select(mut g: Graph, id: u64, paths: [Vec<Segment>]) -> Option<u64> {
+    if g.nodes[id].shape == .Array {
+        let out = Node { shape: .Array }
+        for item in g.nodes[id].children.clone() {
+            out.children.push(g.select(item, paths) ?? g.push(Node { shape: .Leaf }))
+        }
+        return .Some(g.push(move out))
+    }
+    let out = g.push(Node { shape: .Object })
+    // A single key that selects a scalar returns the scalar itself.
+    if paths.len() == 1 && paths[0].len() == 1 && paths[0][0] is .Key(key) {
+        let .Some(found) = g.get(id, key) else { return .None }
+        if g.nodes[found].shape == .Leaf { return .Some(found) }
+        g.set(out, key, found)
+        return .Some(out)
+    }
+    for path in paths { g.merge(out, id, path) }
+    .Some(out)
+}
+
+/// Reads a property: object keys, and the indices and `length` of arrays.
+priv fn Graph.get(mut g: Graph, id: u64, key: str) -> Option<u64> {
+    let count = g.nodes[id].children.len()
+    match g.nodes[id].shape {
+        .Leaf => .None,
+        .Object => {
+            for i in 0..count {
+                if g.nodes[id].keys[i] == key { return .Some(g.nodes[id].children[i]) }
+            }
+            .None
+        }
+        .Array => {
+            if key == "length" { return .Some(g.push(Node { shape: .Leaf, leaf: .Int(count.to_i64()) })) }
+            if incur.js.array_index(key) is .Some(i) && i < count { .Some(g.nodes[id].children[i]) } else { .None }
+        }
+    }
+}
+
+/// Writes a property. Arrays take indices, filling holes with `null`, and `length`. JSON leaves
+/// out their other properties, so those are dropped.
+priv fn Graph.set(mut g: Graph, id: u64, key: str, child: u64) {
+    if g.nodes[id].shape == .Object {
+        for i in 0..g.nodes[id].keys.len() {
+            if g.nodes[id].keys[i] == key {
+                g.nodes[id].children[i] = child
+                return
+            }
+        }
+        g.nodes[id].keys.push(key.clone())
+        g.nodes[id].children.push(child)
+    } else if incur.js.array_index(key) is .Some(i) {
+        g.resize(id, std.num.max(i + 1, g.nodes[id].children.len()))
+        g.nodes[id].children[i] = child
+    } else if key == "length" && g.nodes[child].leaf is .Int(len) && len >= 0 {
+        g.resize(id, len.to_u64())
+    }
+}
+
+priv fn Graph.resize(mut g: Graph, id: u64, len: u64) {
+    let hole = g.push(Node { shape: .Leaf })
+    while g.nodes[id].children.len() < len { g.nodes[id].children.push(hole) }
+    g.nodes[id].children.truncate(len)
+}
+
+/// Copies what `path` selects from `data` into `target`, an object or array.
+priv fn Graph.merge(mut g: Graph, target: u64, data: u64, path: [Segment]) {
+    if path.is_empty() { return }
+    let .Key(key) = path[0] else { return }
+    let .Some(found) = g.get(data, key) else { return }
+    if path.len() == 1 {
+        g.set(target, key, found)
+        return
+    }
+    match path[1] {
+        .Slice { start, end } => {
+            if g.nodes[found].shape != .Array { return }
+            let len = g.nodes[found].children.len()
+            let from = incur.js.relative_index(start, len)
+            let to = std.num.max(from, incur.js.relative_index(end, len))
+            let out = Node { shape: .Array, children: g.nodes[found].children.slice(from, to) }
+            if path.len() > 2 {
+                for i in 0..out.children.len() {
+                    let item = g.push(Node { shape: .Object })
+                    g.merge(item, out.children[i], path[2..])
+                    out.children[i] = item
+                }
+            }
+            let id = g.push(move out)
+            g.set(target, key, id)
+        }
+        .Key(_) => {
+            if g.nodes[found].shape == .Leaf { return }
+            // An object or array that an earlier path selected is extended, anything else replaced.
+            let next = if g.get(target, key) is .Some(existing) && g.nodes[existing].shape != .Leaf {
+                existing
+            } else {
+                let created = g.push(Node { shape: .Object })
+                g.set(target, key, created)
+                created
+            }
+            g.merge(next, found, path[1..])
+        }
+    }
+}

@@ -1,0 +1,290 @@
+/// Runs a command for any front end: the CLI, MCP or HTTP.
+namespace incur
+
+/// How a command receives its arguments and options.
+pub enum Input {
+    /// Command-line tokens, with option defaults from a config file.
+    Argv { tokens: Vec<str>, defaults: Option<Object> }
+    /// Positional arguments from path tokens and options as a JSON object, as over HTTP.
+    Split { tokens: Vec<str>, options: Value }
+    /// Arguments and options in one JSON object, as MCP tool arguments.
+    Flat(Value)
+}
+
+/// Parses input, runs CLI, group and command middleware, and calls the handler: `run`, unless the
+/// command stores its own. The caller fills `c` with what it knows (`agent`, `command`,
+/// `display_name`, `format`, `format_explicit`, `globals`, `request`, `elicitation`, `live`).
+pub fn execute(cli: Cli, command: Command, middleware: [fn(mut Context) -> Option<Error>], input: Input, mut c: Context, run: (mut Context) -> Outcome) -> Outcome needs { std.sys.Env, std.sys.Random, Fetch } {
+    try {
+        run_middleware(cli, middleware, mut c)?
+        for step in command.middleware { stop_on_error(step(mut c))? }
+        let parsed = parse_input(command, input)?
+        c.args = parsed.args.clone()
+        c.options = parsed.options.clone()
+        c.env = incur.parser.parse_env(command.env)?
+        let outcome = call_handler(command, mut c, run)
+        finish_stream(outcome, c)
+    } catch { e => .Failure(e) }
+}
+
+/// Fills the context with what the CLI declares and runs its middleware, then a group's.
+pub fn run_middleware(cli: Cli, middleware: [fn(mut Context) -> Option<Error>], mut c: Context) needs { std.sys.Env } fails { Error } {
+    c.name = cli.name.clone()
+    c.version = cli.options.version.clone()
+    c.vars = cli.options.vars.clone()
+    c.route = cli.route(c.command)
+    c.env = incur.parser.parse_env(cli.options.env)?
+    for step in cli.middleware { stop_on_error(step(mut c))? }
+    for step in middleware { stop_on_error(step(mut c))? }
+}
+
+/// Resolves the aliases in a command path. The root command's route is empty.
+priv fn Cli.route(cli: Cli, path: str) -> str {
+    let commands = cli.commands.clone()
+    let route = ""
+    for token in path.split(" ") {
+        let .Some(i) = index_of(commands, token) else { break }
+        let name = if commands[i].entry is .Alias(target) { target.clone() } else { token.clone() }
+        route = join_path(route, name)
+        if commands[i].entry is .Group(group) { commands = group.get().commands.clone() }
+    }
+    route
+}
+
+priv fn call_handler(command: Command, mut c: Context, run: (mut Context) -> Outcome) -> Outcome needs { std.sys.Random, Fetch } {
+    match command.run {
+        .Closure => run(mut c),
+        .Function(f) => f(mut c).clone(),
+        .Operation(call) => incur.openapi.run(call.view().to_owned(), mut c),
+        .RemoteTool(call) => incur.mcp_source.run(call.view().to_owned(), mut c),
+        .Nothing => Outcome.none(),
+    }
+}
+
+/// Turns the result of a command that called `emit` into a stream led by the chunks that no live
+/// stream wrote.
+priv fn finish_stream(outcome: Outcome, c: Context) -> Outcome {
+    if !c.streaming { return outcome.clone() }
+    let chunks = c.emitted.clone()
+    let cta: Option<CtaBlock> = .None
+    match outcome {
+        .Data { cta: block, .. } => cta = block.clone(),
+        .Stream { chunks: more, cta: block } => {
+            chunks.append_cloned(more)
+            cta = block.clone()
+        }
+        .Failure(e) => chunks.push(.Failure(e.clone())),
+    }
+    .Stream { chunks, cta }
+}
+
+priv fn stop_on_error(error: Option<Error>) fails { Error } {
+    if error is .Some(e) { fail e.clone() }
+}
+
+priv fn parse_input(command: Command, input: Input) -> incur.parser.Parsed fails { Error } {
+    match input {
+        .Argv { tokens, defaults } => incur.parser.parse(tokens, command.args, command.options, defaults)?,
+        .Split { tokens, options } => {
+            let args = incur.parser.parse(tokens, command.args, .None)?.args
+            incur.parser.Parsed { args, options: validate_input(command.options, options)? }
+        }
+        .Flat(params) => {
+            let args = Object.new()
+            let options = Object.new()
+            if params is .Object(given) {
+                for entry in given.entries {
+                    let is_arg = if command.args is .Some(ty) { ty.field(entry.key).is_some() } else { false }
+                    if is_arg { args.put(entry.key, entry.value.clone()) } else { options.put(entry.key, entry.value.clone()) }
+                }
+            }
+            incur.parser.Parsed { args: validate_input(command.args, .Object(args))?, options: validate_input(command.options, .Object(options))? }
+        }
+    }
+}
+
+priv fn validate_input(ty: Option<Type>, value: Value) -> Value fails { Error } {
+    if ty is .Some(given) { incur.parser.validate(given, value)? } else { Value.empty_object() }
+}
+
+/// Generates commands for groups backed by OpenAPI documents and remote MCP servers. Remote MCP
+/// groups mounted directly on this CLI load only when `name` names them or is `.None`.
+pub fn Cli.load(mut cli: Cli, name: Option<str>) needs { std.sys.Random, Fetch } fails { Error } {
+    if !cli.loaded && cli.options.openapi.is_some() && cli.options.fetch.is_some() {
+        cli.loaded = true
+        if cli.options.openapi.clone() is .Some(spec) && cli.options.fetch.clone() is .Some(source) {
+            incur.openapi.generate(mut cli, spec, source, .None, cli.options.openapi_config.clone())?
+        }
+    }
+    load_children(mut cli, name, true)?
+}
+
+/// Loads generated groups below a CLI.
+priv fn load_children(mut cli: Cli, name: Option<str>, root: bool) needs { std.sys.Random, Fetch } fails { Error } {
+    for i in 0..cli.commands.len() {
+        if !(cli.commands[i].entry is .Group(_)) { continue }
+        let .Group(boxed) = cli.commands[i].entry else { continue }
+        let child = boxed.get()
+        let selected = child.source is .Some(.Mcp(_)) && root && name.is_some() && name != .Some(cli.commands[i].name.clone())
+        if selected { continue }
+        if !child.loaded && child.source.is_some() {
+            child.loaded = true
+            match child.source.clone() {
+                .Some(.OpenApi(gateway)) => if gateway.openapi is .Some(spec) {
+                    incur.openapi.generate(mut child, spec, gateway.fetch, gateway.base_path, gateway.openapi_config)?
+                },
+                .Some(.Mcp(source)) => incur.mcp_source.load(mut child, source)?,
+                .None => {}
+            }
+        }
+        load_children(mut child, name, false)?
+        cli.commands[i].entry = .Group(Box.new(move child))
+    }
+}
+
+/// The manifest entries of every command, sorted by name, with group descriptions.
+pub struct Manifest {
+    /// The commands.
+    pub commands: Vec<incur.skill.CommandInfo>
+    /// The groups.
+    pub groups: Vec<incur.skill.Group>
+}
+
+/// Collects the manifest entries of a CLI's commands, its root command included.
+pub fn Cli.manifest(cli: Cli) -> Manifest { manifest_of(cli.root_command(), cli.commands, "") }
+
+/// Collects the manifest entries of a root command and the commands below `prefix`.
+pub fn manifest_of(root: Option<Command>, commands: [Named], prefix: str) -> Manifest {
+    let out = Manifest { commands: [], groups: [] }
+    if root is .Some(command) { out.commands.push(command_info(if prefix.is_empty() { .None } else { .Some(prefix.clone()) }, command)) }
+    add_commands(mut out, commands, prefix)
+    out.commands.sort_by { a, b => incur.js.locale_compare(a.name.clone() ?? "", b.name.clone() ?? "") }
+    out
+}
+
+priv fn add_commands(mut out: Manifest, commands: [Named], prefix: str) {
+    for named in commands {
+        let path = join_path(prefix, named.name)
+        match named.entry {
+            .Alias(_) => {}
+            .Command(command) => out.commands.push(command_info(.Some(path), command.get())),
+            .Gateway(gateway) => out.commands.push(incur.skill.CommandInfo {
+                name: .Some(path),
+                description: gateway.view().description.clone(),
+                hint: .Some("Fetch gateway. Pass path segments and curl-style flags (-X, -H, -d, --key value)."),
+            }),
+            .Group(group) => {
+                let child = group.get()
+                if child.options.description is .Some(description) {
+                    out.groups.push(incur.skill.Group { name: path.clone(), description: description.clone() })
+                }
+                if child.options.root is .Some(root) { out.commands.push(command_info(.Some(path.clone()), root)) }
+                add_commands(mut out, child.commands, path)
+            }
+        }
+    }
+}
+
+/// Appends a name to a space-separated command path.
+pub fn join_path(prefix: str, name: str) -> str { if prefix.is_empty() { name.clone() } else { "$prefix $name" } }
+
+/// Builds the manifest entry of a command, whose examples show its full path.
+priv fn command_info(path: Option<str>, command: Command) -> incur.skill.CommandInfo {
+    incur.skill.CommandInfo {
+        args: command.args.clone(),
+        description: command.description.clone(),
+        env: command.env.clone(),
+        examples: if path is .Some(name) { prefixed_examples(command.examples, name) } else { command.examples.clone() },
+        hint: command.full_hint(),
+        name: path.clone(),
+        options: command.options.clone(),
+        output: command.output.clone(),
+    }
+}
+
+/// Returns examples whose commands start with a command path.
+pub fn prefixed_examples(examples: [Example], path: str) -> Vec<Example> {
+    [Example { command: if e.command.is_empty() { path.clone() } else { "$path ${e.command}" }, description: e.description.clone() } for e in examples]
+}
+
+/// The hint of a command, with a notice appended when the command or its MCP annotations are
+/// destructive.
+pub fn Command.full_hint(command: Command) -> Option<str> {
+    let destructive = command.destructive
+    if command.mcp is .Some(tool) && tool.annotations_value() is .Some(annotations) && annotations.get_view("destructiveHint") is .Some(hint) && hint is .Bool(true) {
+        destructive = true
+    }
+    if !destructive { return command.hint.clone() }
+    let notice = "Confirm with the user before executing this destructive command."
+    let .Some(hint) = non_empty(command.hint) else { return .Some(notice) }
+    .Some(if hint.contains(notice) { hint } else { "$hint $notice" })
+}
+
+/// Walks the config tree to the option defaults of a command path.
+pub fn config_section(config: Value, cli: str, path: str) -> Option<Object> fails { Error } {
+    let node = config.clone()
+    if path != cli {
+        for segment in path.split(" ") {
+            let .Some(children) = node.get_view("commands") else { return .None }
+            let .Some(child) = children.to_owned().get_cloned(segment) else { return .None }
+            node = child
+        }
+    }
+    if !node.is_object() { fail Error.new("Invalid config section for '$path': expected an object") }
+    let .Some(options) = node.get_cloned("options") else { return .None }
+    let .Object(section) = options else { fail Error.new("Invalid config 'options' for '$path': expected an object") }
+    if section.is_empty() { .None } else { .Some(section.clone()) }
+}
+
+/// Loads the config tree from `path`, or from the first search path that exists.
+pub fn Cli.load_config(cli: Cli, path: Option<str> = .None) -> Option<Value> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(config) = cli.options.config else { return .None }
+    let target: Option<str> = .None
+    if path is .Some(given) {
+        target = .Some(resolve_path(given))
+    } else {
+        let files = config.files.clone()
+        if files.is_empty() { files.push("${cli.name}.json") }
+        for file in files {
+            let resolved = resolve_path(file)
+            if std.sys.Fs.exists(resolved) ?? false {
+                target = .Some(resolved)
+                break
+            }
+        }
+    }
+    if config.loader is .Some(loader) {
+        let text: Option<str> = .None
+        if target is .Some(file) { text = (try read_text(file)).ok() }
+        let loaded = loader(ConfigFile { path: target, text }).clone()
+        let .Some(value) = loaded? else { return .None }
+        if !value.is_object() { fail Error.new("Config loader must return a plain object or undefined") }
+        return .Some(value)
+    }
+    let .Some(file) = target else { return .None }
+    let text = read_text(file)?
+    let value = try { incur.json.parse(text)? } catch { e => fail Error.new("Invalid JSON config file: $file\n\nDetails: ${e.message}") }
+    if !value.is_object() { fail Error.new("Invalid config file: expected a top-level object in $file") }
+    .Some(value)
+}
+
+/// Reads a config file. TypeScript reports Node's `fs` message for failures other than a missing
+/// file, whose wording varies by Node version.
+priv fn read_text(file: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => fail Error.new(if kind is .NotFound { "Config file not found: $file" } else { "Cannot read config file: $file" }),
+        std.Malformed { .. } => fail Error.new("Config file is not UTF-8: $file"),
+    }
+}
+
+/// Resolves `~` against `HOME` and other paths against the working directory.
+priv fn resolve_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if path == "~" || path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let rest = path[1..].clone()
+        while rest.starts_with("/") { rest = rest[1..].clone() }
+        return if rest.is_empty() { home } else { std.path.join(home, rest) }
+    }
+    if path.starts_with("/") { return path.clone() }
+    std.path.join(std.sys.Fs.resolve(".") ?? "", path)
+}

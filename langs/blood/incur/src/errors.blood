@@ -1,0 +1,207 @@
+/// Command errors and call-to-action suggestions.
+namespace incur
+
+/// A command failure with a machine-readable code, rendered like the TypeScript `c.error()`.
+pub struct Error {
+    /// Human-readable message.
+    pub message: str
+    /// Machine-readable error code.
+    pub code: str = "UNKNOWN"
+    /// Suggested commands to run next.
+    pub cta: Option<CtaBlock> = .None
+    /// Process exit code. Defaults to 1.
+    pub exit_code: Option<u8> = .None
+    /// Per-field validation errors.
+    pub field_errors: Vec<FieldError> = []
+    /// Actionable hint.
+    pub hint: Option<str> = .None
+    /// Whether the operation can be retried.
+    pub retryable: Option<bool> = .None
+}
+
+/// Returns an `UNKNOWN` error with a message.
+pub fn Error.new(message: str) -> Error { Error { message: message.clone() } }
+
+/// Returns the `error` object of the output envelope.
+pub fn Error.to_value(e: Error) -> Value {
+    let out = Object.new()
+    out.put_str("code", e.code)
+    out.put_str("message", e.message)
+    out.put_str_if_some("hint", e.hint)
+    if e.retryable is .Some(retryable) { out.put("retryable", .Bool(retryable)) }
+    if !e.field_errors.is_empty() { out.put("fieldErrors", .Array([f.to_value() for f in e.field_errors])) }
+    .Object(out)
+}
+
+/// Renders an error for a terminal.
+pub fn Error.to_human(e: Error) -> str {
+    let out = if e.code == "UNKNOWN" || e.code == "COMMAND_NOT_FOUND" { "Error" } else { "Error (${e.code})" }
+    out.push(": ${e.message}")
+    for f in e.field_errors { out.push("\n  ${f.path}: ${f.message}") }
+    if non_empty(e.hint) is .Some(hint) { out.push("\nHint: $hint") }
+    out
+}
+
+/// Builds a validation error from schema issues, with Zod's message and details.
+pub fn Error.validation(issues: [Issue], input: Value) -> Error {
+    let details: Vec<Value> = [issue.to_value() for issue in issues]
+    let fields: Vec<FieldError> = []
+    for issue in issues {
+        let expected = ""
+        let received = ""
+        if issue.kind is .InvalidType { expected: wanted, received: got, .. } {
+            expected = wanted.clone()
+            received = got.clone() ?? ""
+        }
+        fields.push(FieldError {
+            code: issue.code(),
+            expected,
+            message: issue.message.clone(),
+            missing: !has_path(input, issue.path),
+            path: std.text.join([incur.json.to_text(part) for part in issue.path], "."),
+            received,
+        })
+    }
+    let summary = std.text.join([issue.message.clone() for issue in issues], "; ")
+    Error {
+        code: "VALIDATION_ERROR",
+        message: "$summary\n\nDetails: ${incur.json.stringify_pretty(.Array(details))}",
+        field_errors: fields,
+    }
+}
+
+/// Whether the input contains the full issue path. Paths hold object keys and array indices.
+priv fn has_path(input: Value, path: [Value]) -> bool {
+    if path.is_empty() { return true }
+    match path[0] {
+        .Int(index) => {
+            if input is .Array(items) && index >= 0 && index.to_u64() < items.len() {
+                return has_path(items[index.to_u64()], path[1..])
+            }
+            false
+        }
+        .Str(key) => if input.get_view(key) is .Some(found) { has_path(found.to_owned(), path[1..]) } else { false },
+        _ => false,
+    }
+}
+
+/// A field-level validation error.
+pub struct FieldError {
+    /// The Zod issue code.
+    pub code: str
+    /// The expected type.
+    pub expected: str
+    /// Human-readable message.
+    pub message: str
+    /// Whether the input omitted the field.
+    pub missing: bool
+    /// The dotted field path.
+    pub path: str
+    /// The received value, when reported.
+    pub received: str
+}
+
+/// Returns the field error as output data.
+pub fn FieldError.to_value(f: FieldError) -> Value {
+    let out = Object.new()
+    out.put_str("code", f.code)
+    out.put("missing", .Bool(f.missing))
+    out.put_str("path", f.path)
+    out.put_str("expected", f.expected)
+    out.put_str("received", f.received)
+    out.put_str("message", f.message)
+    .Object(out)
+}
+
+/// A suggested command.
+pub struct Cta {
+    /// The command to run, without the CLI name.
+    pub command: str
+    /// What the command does.
+    pub description: Option<str> = .None
+    /// Positional arguments appended as bare values. `true` renders `<name>`.
+    pub args: Object = Object {}
+    /// Options appended as `--key value`. `true` renders `--key <key>`.
+    pub options: Object = Object {}
+}
+
+/// Returns a suggestion.
+pub fn Cta.new(command: str, description: Option<str> = .None) -> Cta { Cta { command: command.clone(), description: description.clone() } }
+
+/// A list of suggested commands with an optional label.
+pub struct CtaBlock {
+    /// Suggested commands.
+    pub commands: Vec<Cta>
+    /// Label. Defaults to `Suggested command:` or `Suggested commands:`.
+    pub description: Option<str> = .None
+}
+
+/// A suggestion with the CLI name and arguments folded into one command line.
+pub struct FormattedCta {
+    /// The full command line.
+    pub command: str
+    /// What the command does.
+    pub description: Option<str> = .None
+}
+
+/// A formatted block of suggestions.
+pub struct FormattedCtaBlock {
+    /// Formatted suggestions.
+    pub commands: Vec<FormattedCta>
+    /// Label.
+    pub description: str
+}
+
+/// Formats a block, prefixing commands with the CLI name. Empty blocks format as `.None`.
+pub fn FormattedCtaBlock.from_block(name: str, block: Option<CtaBlock>) -> Option<FormattedCtaBlock> {
+    let .Some(b) = block else { return .None }
+    if b.commands.is_empty() { return .None }
+    let program = name.split(" ")[0].clone()
+    let commands: Vec<FormattedCta> = []
+    for cta in b.commands {
+        let command = if cta.command == program || cta.command.starts_with("$program ") { cta.command.clone() } else { "$name ${cta.command}" }
+        for arg in cta.args.entries {
+            command.push(if arg.value is .Bool(true) { " <${arg.key}>" } else { " ${incur.json.to_text(arg.value)}" })
+        }
+        for option in cta.options.entries {
+            command.push(if option.value is .Bool(true) { " --${option.key} <${option.key}>" } else { " --${option.key} ${incur.json.to_text(option.value)}" })
+        }
+        commands.push(FormattedCta { command, description: non_empty(cta.description) })
+    }
+    let label = if commands.len() == 1 { "Suggested command:" } else { "Suggested commands:" }
+    .Some(FormattedCtaBlock { commands, description: b.description.clone() ?? label })
+}
+
+/// Returns the block as output data.
+pub fn FormattedCtaBlock.to_value(block: FormattedCtaBlock) -> Value {
+    let commands: Vec<Value> = []
+    for cta in block.commands {
+        let entry = Object.new()
+        entry.put_str("command", cta.command)
+        entry.put_str_if_some("description", cta.description)
+        commands.push(.Object(entry))
+    }
+    let out = Object.new()
+    out.put_str("description", block.description)
+    out.put("commands", .Array(commands))
+    .Object(out)
+}
+
+/// Renders the block for a terminal.
+pub fn FormattedCtaBlock.to_human(block: FormattedCtaBlock) -> str {
+    let width: u64 = 0
+    for cta in block.commands { width = std.num.max(width, incur.js.utf16_len(cta.command)) }
+    let out = "\n${block.description}"
+    for cta in block.commands {
+        out.push("\n  ${cta.command}")
+        if cta.description is .Some(description) {
+            out.push("${incur.js.spaces(width - incur.js.utf16_len(cta.command))}  # $description")
+        }
+    }
+    out
+}
+
+/// Returns the text unless it is missing or empty.
+pub fn non_empty(text: Option<str>) -> Option<str> {
+    if text is .Some(given) && !given.is_empty() { .Some(given.clone()) } else { .None }
+}

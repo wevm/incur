@@ -1,0 +1,703 @@
+/// Schemas for arguments, options, environment variables and outputs.
+///
+/// A `Type` is the Blood counterpart of the Zod schemas the TypeScript package accepts. Derive one
+/// from a struct with `@derive(incur.Command)`, or build one with `Type.string()`, `Type.object(..)`
+/// and the `with_*` steps.
+namespace incur
+
+/// A schema node: a `Kind` with the metadata Zod attaches through `.describe()`, `.default()`,
+/// `.optional()` and `.meta()`.
+pub struct Type {
+    /// The shape of accepted values.
+    pub kind: Kind
+    /// Whether the option counts repeated flags (`-vvv`).
+    pub count: bool = false
+    /// The value used when the input omits the field.
+    pub default: Option<Value> = .None
+    /// Whether the option is deprecated.
+    pub deprecated: bool = false
+    /// Human-readable description.
+    pub description: Option<str> = .None
+    /// Whether the input may omit the field.
+    pub optional: bool = false
+    /// The range of the integer type that stores the value. Validation checks it after the
+    /// declared bounds; JSON Schema omits it.
+    pub int_range: Option<IntRange> = .None
+    /// Whether number and boolean input is converted first, as `z.coerce` does.
+    pub coerce: bool = false
+    /// Whether `.optional()` wraps the default, so JSON Schema and help still report the field as
+    /// optional.
+    pub optional_outer: bool = false
+    /// Whether an object keeps unknown keys, as `.passthrough()` does.
+    pub passthrough: bool = false
+    /// The JSON Schema to emit instead of the derived one, which schemas converted from JSON
+    /// Schema carry to reproduce Zod's output.
+    pub emitted: Option<Box<Emitted>> = .None
+    /// The `x-mcp-header` name MCP clients mirror the field into.
+    pub header: Option<str> = .None
+    /// Always empty: what `Type.fields` lends for a schema that is not an object.
+    pub none: Vec<Field> = []
+}
+
+/// An inclusive integer range.
+@derive(Copy)
+pub struct IntRange { pub min: i64, pub max: i64 }
+
+/// The JSON Schema of a node for each side.
+pub struct Emitted { pub output: Value, pub input: Value }
+
+/// A string format Zod checks with a regular expression, such as `z.iso.datetime()`.
+pub struct StringFormat {
+    /// Zod's format name, reported in issues.
+    pub name: str
+    /// The JSON Schema `format` value, or `.None` to omit it.
+    pub json_name: Option<str>
+    /// The regular expression source.
+    pub pattern: str
+    /// The issue message.
+    pub message: str
+}
+
+/// Inclusive bounds: values for numbers, UTF-16 length for strings, item count for arrays.
+@derive(Copy)
+pub struct Bounds { pub min: Option<f64> = .None, pub max: Option<f64> = .None }
+
+/// The shape of a schema node.
+pub enum Kind {
+    /// A list of values.
+    Array { items: Box<Type>, bounds: Bounds }
+    /// `true` or `false`.
+    Boolean
+    /// One of a fixed set of strings.
+    Enum(Vec<str>)
+    /// A safe integer.
+    Integer(Bounds)
+    /// A finite number.
+    Number(Bounds)
+    /// An object with named fields, in declaration order.
+    Object(Vec<Field>)
+    /// A string, with a format check and the patterns it must match.
+    String { bounds: Bounds, format: Option<StringFormat>, patterns: Vec<str> }
+    /// Any value.
+    Unknown
+    /// `null`.
+    Nil
+    /// One exact value.
+    Literal(Value)
+    /// Any of several schemas, tried in order.
+    Union(Vec<Type>)
+}
+
+/// A named field of an object schema.
+pub struct Field {
+    /// The field name as it appears in input and output.
+    pub name: str
+    /// The field schema.
+    pub ty: Type
+    /// Single-character alias for the option (`-D`).
+    pub alias: Option<str> = .None
+}
+
+/// Which side of a schema JSON Schema describes.
+@derive(Copy, Eq)
+pub enum Side {
+    /// Parsed values: fields with defaults are required and objects reject unknown keys.
+    Output
+    /// Accepted input: fields with defaults are optional and objects accept unknown keys.
+    Input
+}
+
+/// Returns a schema of the given shape.
+pub fn Type.new(move kind: Kind) -> Type { Type { kind } }
+
+/// Returns a string schema.
+pub fn Type.string() -> Type { Type { kind: .String { bounds: Bounds {}, format: .None, patterns: [] } } }
+
+/// Returns a boolean schema.
+pub fn Type.boolean() -> Type { Type { kind: .Boolean } }
+
+/// Returns a number schema.
+pub fn Type.number() -> Type { Type { kind: .Number(Bounds {}) } }
+
+/// Returns an integer schema.
+pub fn Type.integer() -> Type { Type { kind: .Integer(Bounds {}) } }
+
+/// Returns a schema that accepts any value.
+pub fn Type.unknown() -> Type { Type { kind: .Unknown } }
+
+/// Returns a schema that accepts one of `values`.
+pub fn Type.one_of(values: [str]) -> Type { Type { kind: .Enum([value.clone() for value in values]) } }
+
+/// Returns an array schema.
+pub fn Type.array(move items: Type) -> Type { Type { kind: .Array { items: Box.new(move items), bounds: Bounds {} } } }
+
+/// Returns an object schema.
+pub fn Type.object(move fields: Vec<Field>) -> Type { Type { kind: .Object(fields) } }
+
+/// Returns the schema with a description.
+pub fn Type.with_description(move ty: Type, text: str) -> Type { Type { description: .Some(text.clone()), ..ty } }
+
+/// Returns the schema with a default.
+pub fn Type.with_default(move ty: Type, move value: Value) -> Type { Type { default: .Some(value), ..ty } }
+
+/// Returns the schema made optional. A default set earlier stays inside `.optional()`.
+pub fn Type.with_optional(move ty: Type) -> Type {
+    let outer = ty.default.is_some()
+    Type { optional: true, optional_outer: outer, ..ty }
+}
+
+/// Returns the schema with input converted first, as `z.coerce` does.
+pub fn Type.with_coerce(move ty: Type) -> Type { Type { coerce: true, ..ty } }
+
+/// Returns the schema marked deprecated.
+pub fn Type.with_deprecated(move ty: Type) -> Type { Type { deprecated: true, ..ty } }
+
+/// Returns a number schema that counts repeated flags.
+pub fn Type.with_count(move ty: Type) -> Type { Type { count: true, ..ty } }
+
+/// Returns the schema with bounds on its value, length or item count. Other kinds are unchanged.
+pub fn Type.with_bounds(move ty: Type, bounds: Bounds) -> Type {
+    match ty.kind {
+        .Array { .. } => {
+            let Type { kind, .. } = ty.clone()
+            if kind is .Array { items, .. } { ty.kind = .Array { items: items.clone(), bounds } }
+        }
+        .Integer(_) => ty.kind = .Integer(bounds),
+        .Number(_) => ty.kind = .Number(bounds),
+        .String { .. } => {
+            let kind = ty.kind.clone()
+            if kind is .String { format, patterns, .. } { ty.kind = .String { bounds, format: format.clone(), patterns: patterns.clone() } }
+        }
+        _ => {}
+    }
+    move ty
+}
+
+/// Returns a field.
+pub fn Field.new(name: str, move ty: Type) -> Field { Field { name: name.clone(), ty } }
+
+/// Returns the field with a short alias, one character.
+pub fn Field.with_alias(move f: Field, alias: str) -> Field { Field { alias: .Some(alias.clone()), ..f } }
+
+/// Borrows the fields of an object schema, or an empty slice.
+pub fn Type.fields(ty: Type) -> [Field] {
+    match ty.kind {
+        .Object(fields) => fields.view_of(),
+        _ => ty.none.view_of(),
+    }
+}
+
+/// Borrows the field with the given name.
+pub fn Type.field(ty: Type, name: str) -> Option<view Field> {
+    let fields = ty.fields()
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(fields[i]) }
+    }
+    .None
+}
+
+/// Whether the input may omit the field without a default, as Zod's `optout` reports.
+pub fn Type.is_optional(ty: Type) -> bool { ty.optional && (ty.default.is_none() || ty.optional_outer) }
+
+/// Borrows the only non-null option of a union, such as `type: ["array", "null"]` converts to, as
+/// the parser and help read it. Any other schema is itself.
+pub fn Type.unwrap(ty: Type) -> view Type {
+    let .Union(options) = ty.kind else { return ty }
+    let found: Option<u64> = .None
+    for i in 0..options.len() {
+        if options[i].kind is .Nil { continue }
+        if found.is_some() { return ty }
+        found = .Some(i)
+    }
+    if found is .Some(i) { options[i].unwrap() } else { ty }
+}
+
+/// Whether the schema is an array, reading `T | null` as `T`.
+pub fn Type.is_array(ty: Type) -> bool { ty.unwrap().kind is .Array { .. } }
+
+/// The type label help shows.
+pub fn Type.type_name(ty: Type) -> str {
+    if ty.count { return "count" }
+    match ty.unwrap().kind {
+        .Array { .. } => "array",
+        .Boolean => "boolean",
+        .Enum(values) => std.text.join(values, "|"),
+        .Integer(_) | .Number(_) => "number",
+        .String { .. } => "string",
+        _ => "value",
+    }
+}
+
+/// Converts a schema to the JSON Schema Zod's `z.toJSONSchema()` emits, with the same key order.
+pub fn Type.json_schema(ty: Type, side: Side = .Output) -> Value {
+    if ty.emitted is .Some(emitted) {
+        let pair = emitted.view()
+        return if side == .Output { pair.output.clone() } else { pair.input.clone() }
+    }
+    let out = Object.new()
+    let wrapped = ty.optional || ty.default.is_some()
+    // Zod lists wrapper metadata before the inner type and plain metadata after it.
+    if wrapped { put_metadata(mut out, ty) }
+    match ty.kind {
+        .Array { items, bounds } => {
+            // Zod lists array bounds before the type.
+            put_bound(mut out, "minItems", bounds.min)
+            put_bound(mut out, "maxItems", bounds.max)
+            out.put_str("type", "array")
+            out.put("items", items.view().json_schema(side))
+        }
+        .Boolean => out.put_str("type", "boolean"),
+        .Enum(values) => {
+            out.put_str("type", "string")
+            out.put("enum", Value.from_strs(values))
+        }
+        .Integer(bounds) => {
+            out.put_str("type", "integer")
+            out.put("minimum", .Float(bounds.min ?? -incur.js.MAX_SAFE_INTEGER))
+            out.put("maximum", .Float(bounds.max ?? incur.js.MAX_SAFE_INTEGER))
+        }
+        .Number(bounds) => {
+            out.put_str("type", "number")
+            put_bound(mut out, "minimum", bounds.min)
+            put_bound(mut out, "maximum", bounds.max)
+        }
+        .Object(fields) => {
+            out.put_str("type", "object")
+            let properties = Object.new()
+            let required: Vec<Value> = []
+            for f in fields {
+                properties.put(f.name, f.ty.json_schema(side))
+                let optional = if side == .Input { f.ty.optional || f.ty.default.is_some() } else { f.ty.is_optional() }
+                if !optional { required.push(Value.from_str(f.name)) }
+            }
+            out.put("properties", .Object(properties))
+            if !required.is_empty() { out.put("required", .Array(required)) }
+            if ty.passthrough {
+                out.put("additionalProperties", Value.empty_object())
+            } else if side == .Output {
+                out.put("additionalProperties", .Bool(false))
+            }
+        }
+        .String { bounds, format, patterns } => {
+            out.put_str("type", "string")
+            put_bound(mut out, "minLength", bounds.min)
+            put_bound(mut out, "maxLength", bounds.max)
+            let all: Vec<str> = []
+            if format is .Some(f) {
+                // A `pattern` check replaces the format Zod reports.
+                if patterns.is_empty() { out.put_str_if_some("format", f.json_name) }
+                all.push(f.pattern.clone())
+            }
+            for pattern in patterns { all.push(pattern.clone()) }
+            if all.len() == 1 { out.put_str("pattern", all[0]) }
+            // Several patterns combine with `allOf`.
+            if all.len() > 1 { out.put("allOf", .Array([pattern_schema(pattern) for pattern in all])) }
+        }
+        .Unknown => {}
+        .Nil => out.put_str("type", "null"),
+        .Literal(value) => {
+            let name = received_name(value)
+            out.put_str("type", if name == "array" { "object" } else { name })
+            out.put("const", value.clone())
+        }
+        .Union(options) => out.put("anyOf", .Array([option.json_schema(side) for option in options])),
+    }
+    if !wrapped { put_metadata(mut out, ty) }
+    .Object(out)
+}
+
+priv fn pattern_schema(pattern: str) -> Value {
+    let out = Object.new()
+    out.put_str("pattern", pattern)
+    .Object(out)
+}
+
+/// Writes the default, description and `.meta()` keys of a node.
+priv fn put_metadata(mut out: Object, ty: Type) {
+    if ty.default is .Some(value) { out.put("default", value.clone()) }
+    out.put_str_if_some("description", ty.description)
+    if ty.count { out.put("count", .Bool(true)) }
+    if ty.deprecated { out.put("deprecated", .Bool(true)) }
+    out.put_str_if_some("x-mcp-header", ty.header)
+}
+
+priv fn put_bound(mut out: Object, key: str, bound: Option<f64>) {
+    if bound is .Some(value) { out.put(key, .Float(value)) }
+}
+
+/// Zod's name for the type of a received value.
+priv fn received_name(value: Value) -> str {
+    match value {
+        .Array(_) => "array",
+        .Bool(_) => "boolean",
+        .Null => "null",
+        .Int(_) | .BigInt(_) | .Float(_) => "number",
+        .Object(_) => "object",
+        .Str(_) => "string",
+    }
+}
+
+/// A validation issue, matching the issues Zod reports.
+pub struct Issue {
+    /// What failed.
+    pub kind: Issue.Kind
+    /// Human-readable message.
+    pub message: str
+    /// Path to the failing value: object keys as strings and array indices as numbers.
+    pub path: Vec<Value>
+}
+
+/// The kind of a validation issue.
+pub enum Issue.Kind {
+    /// The value has the wrong type. `format` is Zod's numeric format, for integers, and
+    /// `received` the received value, reported for non-finite numbers.
+    InvalidType { expected: str, format: Option<str>, received: Option<str> }
+    /// The value is not one of the allowed values.
+    InvalidValue(Vec<Value>)
+    /// A string does not match a format or pattern.
+    InvalidFormat { format: str, pattern: str }
+    /// No option of a union matched. Holds each option's issues.
+    InvalidUnion(Vec<Vec<Issue>>)
+    /// The value exceeds a maximum.
+    TooBig { bound: Value, origin: str }
+    /// The value is under a minimum.
+    TooSmall { bound: Value, origin: str }
+}
+
+/// Returns the Zod issue code.
+pub fn Issue.code(issue: Issue) -> str {
+    match issue.kind {
+        .InvalidType { .. } => "invalid_type",
+        .InvalidValue(_) => "invalid_value",
+        .InvalidFormat { .. } => "invalid_format",
+        .InvalidUnion(_) => "invalid_union",
+        .TooBig { .. } => "too_big",
+        .TooSmall { .. } => "too_small",
+    }
+}
+
+/// Returns the issue as Zod serializes it in `ZodError.message`, with the same key order.
+pub fn Issue.to_value(issue: Issue) -> Value {
+    let out = Object.new()
+    let code = issue.code()
+    match issue.kind {
+        .InvalidType { expected, format, received } => {
+            out.put_str("expected", expected)
+            out.put_str_if_some("format", format)
+            out.put_str("code", code)
+            out.put_str_if_some("received", received)
+        }
+        .InvalidValue(values) => {
+            out.put_str("code", code)
+            out.put("values", .Array(values.clone()))
+        }
+        .InvalidFormat { format, pattern } => {
+            out.put_str("origin", "string")
+            out.put_str("code", code)
+            out.put_str("format", format)
+            out.put_str("pattern", pattern)
+        }
+        .InvalidUnion(options) => {
+            out.put_str("code", code)
+            let errors: Vec<Value> = []
+            for list in options { errors.push(.Array([nested.to_value() for nested in list])) }
+            out.put("errors", .Array(errors))
+        }
+        .TooBig { bound, origin } => put_bound_issue(mut out, code, "maximum", bound, origin),
+        .TooSmall { bound, origin } => put_bound_issue(mut out, code, "minimum", bound, origin),
+    }
+    out.put("path", .Array(issue.path.clone()))
+    out.put_str("message", issue.message)
+    .Object(out)
+}
+
+priv fn put_bound_issue(mut out: Object, code: str, key: str, bound: Value, origin: str) {
+    // Zod's safe-integer check reports its issue with a note and a different key order.
+    if origin == "int" {
+        out.put_str("code", code)
+        out.put(key, bound.clone())
+        out.put_str("note", "Integers must be within the safe integer range.")
+        out.put_str("origin", origin)
+    } else {
+        out.put_str("origin", origin)
+        out.put_str("code", code)
+        out.put(key, bound.clone())
+    }
+    out.put("inclusive", .Bool(true))
+}
+
+/// Validation state: the current path and the issues found.
+pub struct Validator {
+    /// The path of the value being validated.
+    pub path: Vec<Value> = []
+    /// Issues found so far.
+    pub issues: Vec<Issue> = []
+}
+
+/// Validates `value` against `ty`, applying defaults and stripping unknown object keys. Returns
+/// `.None` when an optional value is absent or validation fails.
+pub fn Validator.parse(mut v: Validator, ty: Type, value: Option<view Value>) -> Option<Value> {
+    if value.is_none() {
+        if ty.default is .Some(default) { return .Some(default.clone()) }
+        if ty.optional && ty.kind is .Union(options) {
+            // `.optional()` still runs a union with a defaulted option and drops its issues.
+            for option in options {
+                if option.default.is_some() {
+                    let nested = Validator {}
+                    return nested.parse_union(options, value)
+                }
+            }
+        }
+        if ty.optional || ty.kind is .Unknown { return .None }
+    }
+    match ty.kind {
+        .Enum(values) => {
+            if value is .Some(given) && given is .Str(text) && values.contains(text) { return .Some(Value.from_str(text)) }
+            let shown = [incur.json.stringify(Value.from_str(allowed)) for allowed in values]
+            let message = if shown.len() == 1 {
+                "Invalid input: expected ${shown[0]}"
+            } else {
+                "Invalid option: expected one of ${std.text.join(shown, "|")}"
+            }
+            v.issue(.InvalidValue([Value.from_str(allowed) for allowed in values]), message)
+            return .None
+        }
+        .Literal(expected) => {
+            let shown = incur.json.stringify(expected)
+            if value is .Some(given) && incur.json.stringify(given.to_owned()) == shown { return .Some(given.to_owned()) }
+            v.issue(.InvalidValue([expected.clone()]), "Invalid input: expected $shown")
+            return .None
+        }
+        .Union(options) => return v.parse_union(options, value),
+        _ => {}
+    }
+    if value is .Some(given) {
+        return if ty.coerce { v.parse_present(ty, coerced(ty, given)) } else { v.parse_present(ty, given) }
+    }
+    if !ty.coerce {
+        v.invalid_type(ty, "undefined", .None)
+        return .None
+    }
+    // Coercion converts a missing value too: `Number(undefined)` is NaN and `Boolean(undefined)`
+    // is false.
+    v.parse_present(ty, if ty.kind is .Boolean { Value.Bool(false) } else { Value.Float(std.f64.NAN) })
+}
+
+/// Validates a value with the options of a union, as `z.union` does.
+priv fn Validator.parse_union(mut v: Validator, options: Vec<Type>, value: Option<view Value>) -> Option<Value> {
+    // Options validate on their own, so their issue paths are relative. A missing value reaches
+    // every option, as Zod passes `undefined` to each.
+    let failures: Vec<Vec<Issue>> = []
+    let continuing: Vec<u64> = []
+    for option in options {
+        let nested = Validator {}
+        let parsed = nested.parse(option, value)
+        if nested.issues.is_empty() { return parsed }
+        if !aborted(nested.issues) { continuing.push(failures.len()) }
+        failures.push(nested.issues.clone())
+    }
+    // The one option that failed only checks reports its issues, as Zod does.
+    if continuing.len() == 1 {
+        for found in failures[continuing[0]] {
+            let path = v.path.clone()
+            path.append_cloned(found.path)
+            v.issues.push(Issue { path, ..found.clone() })
+        }
+        return .None
+    }
+    v.issue(.InvalidUnion(failures), "Invalid input")
+    .None
+}
+
+/// Validates a value that is present in the input.
+priv fn Validator.parse_present(mut v: Validator, ty: Type, value: Value) -> Option<Value> {
+    match ty.kind {
+        .Array { items, bounds } => if value is .Array(given) {
+            let out: Vec<Value> = Vec.with_capacity(given.len())
+            for i in 0..given.len() {
+                v.path.push(.Int(i.to_i64()))
+                out.push(v.parse(items.view(), .Some(given[i])) ?? .Null)
+                v.path.truncate(v.path.len() - 1)
+            }
+            v.check_bounds(.Int(given.len().to_i64()), bounds, "array")
+            return .Some(.Array(out))
+        },
+        .Boolean => if value is .Bool(_) { return .Some(value.clone()) },
+        .Unknown => return .Some(value.clone()),
+        .Nil => if value is .Null { return .Some(.Null) },
+        .Integer(bounds) => return v.parse_number(ty, bounds, value, true),
+        .Number(bounds) => return v.parse_number(ty, bounds, value, false),
+        .Object(fields) => if value is .Object(given) {
+            let out = Object.new()
+            for f in fields {
+                v.path.push(Value.from_str(f.name))
+                if v.parse(f.ty, given.get_view(f.name)) is .Some(parsed) { out.put(f.name, parsed.clone()) }
+                v.path.truncate(v.path.len() - 1)
+            }
+            if ty.passthrough {
+                for entry in given.entries {
+                    if ty.field(entry.key).is_none() { out.put(entry.key, entry.value.clone()) }
+                }
+            }
+            return .Some(.Object(out))
+        },
+        .String { bounds, format, patterns } => if value is .Str(text) {
+            let before = v.issues.len()
+            v.check_bounds(.Int(incur.js.utf16_len(text).to_i64()), bounds, "string")
+            if format is .Some(f) && !pattern_matches(f.pattern, text) {
+                v.issue(.InvalidFormat { format: f.name.clone(), pattern: f.pattern.clone() }, f.message)
+            }
+            for pattern in patterns {
+                if !pattern_matches(pattern, text) {
+                    v.issue(.InvalidFormat { format: "regex", pattern: "/$pattern/" }, "Invalid string: must match pattern /$pattern/")
+                }
+            }
+            return if v.issues.len() > before { .None } else { .Some(value.clone()) }
+        },
+        // `parse` handles enums, literals and unions before reaching here.
+        .Enum(_) | .Literal(_) | .Union(_) => {}
+    }
+    v.invalid_type(ty, received_name(value), .None)
+    .None
+}
+
+priv fn Validator.parse_number(mut v: Validator, ty: Type, bounds: Bounds, value: Value, integer: bool) -> Option<Value> {
+    let .Some(number) = value.as_f64() else {
+        v.invalid_type(ty, received_name(value), .None)
+        return .None
+    }
+    if !number.is_finite() {
+        // Zod names NaN in the message but reports infinities as numbers.
+        let nan = number.is_nan()
+        v.invalid_type(ty, if nan { "NaN" } else { "number" }, .Some(if nan { "NaN" } else { "Infinity" }))
+        return .None
+    }
+    let before = v.issues.len()
+    if integer {
+        if value is .Float(_) && number.trunc() != number {
+            v.issue(.InvalidType { expected: "int", format: .Some("safeint"), received: .None }, "Invalid input: expected int, received number")
+            return .None
+        }
+        let min = bounds.min ?? -incur.js.MAX_SAFE_INTEGER
+        let max = bounds.max ?? incur.js.MAX_SAFE_INTEGER
+        let unsafe_low = min == -incur.js.MAX_SAFE_INTEGER && compare(value, min) == .Less
+        let unsafe_high = max == incur.js.MAX_SAFE_INTEGER && compare(value, max) == .Greater
+        v.check_bounds(value, Bounds { min: .Some(min), max: .Some(max) }, if unsafe_low || unsafe_high { "int" } else { "number" })
+    } else {
+        v.check_bounds(value, bounds, "number")
+    }
+    if v.issues.len() > before { return .None }
+    if ty.int_range is .Some(range) { v.check_range(value, range) }
+    // Integers coerced from argv and the environment are floats until here.
+    if integer && value is .Float(_) { .Some(.Int(number.to_i64())) } else { .Some(value.clone()) }
+}
+
+/// Whether a pattern matches. Patterns the regular expression engine refuses always match.
+priv fn pattern_matches(pattern: str, text: str) -> bool {
+    try { regex.is_match(regex.Matcher.compile(pattern, regex.CompileOptions {})?, text) } catch { regex.Refused { .. } => true }
+}
+
+/// Records an issue at the current path.
+priv fn Validator.issue(mut v: Validator, move kind: Issue.Kind, message: str) {
+    v.issues.push(Issue { kind, message: message.clone(), path: v.path.clone() })
+}
+
+/// Reports an `invalid_type` issue for `ty`.
+priv fn Validator.invalid_type(mut v: Validator, ty: Type, got: str, received: Option<str>) {
+    let expected = match ty.kind {
+        .Array { .. } => "array",
+        .Boolean => "boolean",
+        .Integer(_) | .Number(_) => "number",
+        .Object(_) => "object",
+        .Nil => "null",
+        // Enums, literals, unions and unknown values never report a type mismatch.
+        .Enum(_) | .String { .. } | .Unknown | .Literal(_) | .Union(_) => "string",
+    }
+    v.issue(.InvalidType { expected: expected.clone(), format: .None, received: received.clone() }, "Invalid input: expected $expected, received $got")
+}
+
+/// Reports `too_small` and `too_big` issues for a number, length or item count.
+priv fn Validator.check_bounds(mut v: Validator, value: Value, bounds: Bounds, origin: str) {
+    if bounds.min is .Some(min) && compare(value, min) == .Less { v.too_small(.Float(min), origin) }
+    if bounds.max is .Some(max) && compare(value, max) == .Greater { v.too_big(.Float(max), origin) }
+}
+
+/// Reports a number that is not an integer or does not fit the integer type storing it.
+priv fn Validator.check_range(mut v: Validator, value: Value, range: IntRange) {
+    let number = value.as_f64() ?? 0.0
+    if number.trunc() != number {
+        v.issue(.InvalidType { expected: "int", format: .None, received: .None }, "Invalid input: expected int, received number")
+        return
+    }
+    let int = if value is .Int(i) { i } else { number.to_i64() }
+    if int < range.min { v.too_small(.Int(range.min), "number") }
+    if int > range.max { v.too_big(.Int(range.max), "number") }
+}
+
+priv fn Validator.too_small(mut v: Validator, move bound: Value, origin: str) {
+    let message = "Too small: expected $origin to ${verb(origin)} >=${incur.json.to_text(bound)}${unit(origin)}"
+    v.issue(.TooSmall { bound, origin: origin.clone() }, message)
+}
+
+priv fn Validator.too_big(mut v: Validator, move bound: Value, origin: str) {
+    let message = "Too big: expected $origin to ${verb(origin)} <=${incur.json.to_text(bound)}${unit(origin)}"
+    v.issue(.TooBig { bound, origin: origin.clone() }, message)
+}
+
+/// The unit Zod's bound messages name for an origin.
+priv fn unit(origin: str) -> str {
+    match origin {
+        "string" => " characters",
+        "array" => " items",
+        _ => "",
+    }
+}
+
+/// The verb Zod's bound messages use for an origin.
+priv fn verb(origin: str) -> str { if unit(origin).is_empty() { "be" } else { "have" } }
+
+/// Compares a number with a finite bound exactly, without rounding integers to floats.
+priv fn compare(value: Value, limit: f64) -> Ordering {
+    let .Int(int) = value else { return order((value.as_f64() ?? 0.0), limit) }
+    // Bounds beyond the `i64` range compare by sign.
+    if limit >= 9223372036854775808.0 { return .Less }
+    if limit < -9223372036854775808.0 { return .Greater }
+    let floor = limit.floor()
+    let found = int.cmp(floor.to_i64())
+    if found == .Equal && floor != limit { .Less } else { found }
+}
+
+priv fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Converts input as `Number(value)` or `Boolean(value)` does for coerced schemas.
+priv fn coerced(ty: Type, value: Value) -> Value {
+    if ty.kind is .Boolean {
+        return .Bool(match value {
+            .Null => false,
+            .Bool(b) => b,
+            .Str(text) => !text.is_empty(),
+            .Int(i) => i != 0,
+            .Float(f) => f != 0.0 && !f.is_nan(),
+            .BigInt(_) | .Array(_) | .Object(_) => true,
+        })
+    }
+    if !(ty.kind is .Integer(_) | .Number(_)) { return value.clone() }
+    match value {
+        .Null => .Int(0),
+        .Bool(b) => .Int(if b { 1 } else { 0 }),
+        .Str(text) => .Float(incur.js.to_number(text)),
+        .Int(_) | .BigInt(_) | .Float(_) => value.clone(),
+        // An array converts through its string form.
+        .Array(items) => if items.is_empty() { .Int(0) } else { .Float(if items.len() == 1 { incur.js.to_number(incur.json.to_text(items[0])) } else { std.f64.NAN }) },
+        .Object(_) => .Float(std.f64.NAN),
+    }
+}
+
+/// Whether issues stop Zod from trying later checks: type and value mismatches do, while failed
+/// bounds and formats let parsing continue.
+priv fn aborted(issues: Vec<Issue>) -> bool {
+    for found in issues {
+        if !(found.kind is .TooBig { .. } | .TooSmall { .. } | .InvalidFormat { .. }) { return true }
+    }
+    false
+}

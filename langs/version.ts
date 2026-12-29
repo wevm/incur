@@ -27,7 +27,12 @@ const targets: [file: string, patterns: RegExp[]][] = [
   ['langs/python/uv.lock', [/\nname = "incur-cli"\nversion = "([^"]+)"/]],
   ['langs/zig/build.zig.zon', [/\n {4}\.version = "([^"]+)"/]],
   ['langs/zig/README.md', [/download\/incur@([^/]+)\//, /incur-zig-([^/]+)\.tar\.gz/]],
-  ['langs/README.md', [/download\/incur@([^/]+)\//, /incur-zig-([^/]+)\.tar\.gz/]],
+  ['langs/blood/incur/package.blood', [/\n {4}version: "([^"]+)"/]],
+  ['langs/blood/README.md', [/--tag incur@(\S+)/]],
+  [
+    'langs/README.md',
+    [/download\/incur@([^/]+)\//, /incur-zig-([^/]+)\.tar\.gz/, /--tag incur@(\S+)/],
+  ],
 ]
 
 const stale: string[] = []

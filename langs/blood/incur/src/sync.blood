@@ -1,0 +1,540 @@
+/// Skill sync and MCP registration with coding agents: `skills add`, `skills list`, `mcp add` and
+/// the stale-skills notice.
+///
+/// `skills add` writes the generated skill files and the included `SKILL.md` files to a staging
+/// directory, copies each skill to `.agents/skills/<name>` under `HOME` (or the working directory
+/// with `--no-global`), and links it into the skills directory of every detected agent that does
+/// not read `.agents/skills`. The installed skills, their paths and a hash of the commands are
+/// recorded in `$XDG_DATA_HOME/incur/<name>.json` for listing, cleanup and the stale-skills
+/// notice.
+namespace incur.sync
+
+/// A safe npm package name, such as `my-cli` or `@scope/my-cli`.
+priv const PACKAGE_NAME: str = r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$"
+
+/// An exact version: `1.2.3` with optional prerelease and build identifiers.
+priv const EXACT_VERSION: str = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$"
+
+priv fn matches(pattern: str, text: str) -> bool {
+    regex.is_match(regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { regex.Refused { .. } => return false }, text)
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// The working directory.
+priv fn working_dir() -> str needs { std.sys.Fs } { std.sys.Fs.resolve(".") ?? "." }
+
+/// Whether a path exists, following symlinks.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+/// Removes a file, link or directory. What cannot be removed stays, as the reference's `rmForce`
+/// leaves it.
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+/// The last segment of a path.
+priv fn base_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// Returns the skills metadata file of a CLI's global installs, or of its installs in a project
+/// directory.
+priv fn meta_path(name: str, project: Option<str>) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home(), ".local/share")
+    let .Some(dir) = project else { return std.path.join(root, "incur/$name.json") }
+    let digest = std.enc.hex_32(std.crypto.sha256(dir))
+    std.path.join(root, "incur/projects/${digest[..16]}/$name.json")
+}
+
+/// Returns the string items of an array property.
+priv fn string_items(value: incur.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if value.get_view(key) is .Some(found) && found is .Array(items) {
+        for item in items {
+            if item is .Str(text) { out.push(text.clone()) }
+        }
+    }
+    out
+}
+
+/// Returns the names of previously synced skills that are still installed: the recorded paths
+/// that hold a `SKILL.md`, or for older metadata without paths, the recorded skills found under
+/// `~/.agents/skills` or `<cwd>/.agents/skills`. Reads the metadata of global installs, or with
+/// `global` false, of installs in the project at `cwd`.
+priv fn installed_skills(name: str, cwd: str, global: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(meta) = incur.update.read_json(meta_path(name, if global { .None } else { .Some(cwd.clone()) })) else { return [] }
+    let skills = string_items(meta, "skills")
+    if skills.is_empty() { return [] }
+    let paths = string_items(meta, "paths")
+    if !paths.is_empty() { return [base_name(path) for path in paths if exists("$path/SKILL.md")] }
+    let bases = [std.path.join(home(), ".agents/skills"), std.path.join(cwd, ".agents/skills")]
+    [skill.clone() for skill in skills if exists("${bases[0]}/$skill/SKILL.md") || exists("${bases[1]}/$skill/SKILL.md")]
+}
+
+/// The skill files of a CLI's commands at a depth, with the CLI description as the top-level group
+/// description.
+priv fn generated(cli: incur.Cli, sync: incur.Sync, depth: f64) -> Vec<incur.skill.File> {
+    let manifest = cli.manifest()
+    let groups: Vec<incur.skill.Group> = []
+    if incur.non_empty(cli.options.description) is .Some(description) {
+        groups.push(incur.skill.Group { name: cli.name.clone(), description })
+    }
+    groups.append_cloned(manifest.groups)
+    incur.skill.split(cli.name, manifest.commands, groups, depth, sync.command)
+}
+
+/// A `SKILL.md` an `include` pattern matched.
+priv struct Included { name: str, description: Option<str>, content: str }
+
+/// Reads the `SKILL.md` files the `include` patterns match: `<pattern>/SKILL.md` where the last
+/// segment of the pattern may be `*`, or `SKILL.md` itself for `_root`. As in `fs.glob`, `*` skips
+/// symlinks and hidden directories. A skill is named after its directory, or for `_root`, after its
+/// frontmatter name or the CLI.
+priv fn included(cli_name: str, patterns: [str], root: str) -> Vec<Included> needs { std.sys.Fs } {
+    let out: Vec<Included> = []
+    for pattern in patterns {
+        let dirs: Vec<str> = if pattern == "_root" {
+            ["."]
+        } else if pattern == "*" || pattern.ends_with("/*") {
+            let parent = if pattern == "*" { "" } else { pattern[..pattern.len() - 2].clone() }
+            let entries = std.sys.Fs.list(std.path.join(root, parent)) ?? []
+            [std.path.join(parent, entry.name) for entry in entries if entry.kind == .Dir && !entry.name.starts_with(".")]
+        } else {
+            [pattern.clone()]
+        }
+        for dir in dirs {
+            let .Some(content) = incur.update.read_file(std.path.join(root, "$dir/SKILL.md")) else { continue }
+            // Invalid frontmatter skips the file.
+            let parsed = incur.yaml.parse_frontmatter(content) catch { incur.json.SyntaxError { .. } => continue }
+            let meta = parsed ?? incur.Value.Null
+            let name = if pattern == "_root" { meta.get_str("name") ?? cli_name } else { base_name(std.path.normalize(dir)) }
+            out.push(Included { name, description: meta.get_str("description"), content })
+        }
+    }
+    out
+}
+
+/// A skill and whether it is installed.
+pub struct Listed {
+    /// The skill name.
+    pub name: str
+    /// The frontmatter description.
+    pub description: Option<str> = .None
+    /// Whether a previous `skills add` installed it and it is still on disk.
+    pub installed: bool
+}
+
+/// Lists the skills `skills add` would install, sorted by name, with their install status.
+pub fn list(cli: incur.Cli, program: Option<str>) -> Vec<Listed> needs { std.sys.Env, std.sys.Fs } {
+    let sync = cli.options.sync.clone() ?? incur.Sync {}
+    let cwd = working_dir()
+    let installed = installed_skills(cli.name, cwd, true)
+    installed.append_move(installed_skills(cli.name, cwd, false))
+    let out: Vec<Listed> = []
+    for file in generated(cli, sync, sync.depth) {
+        out.push(Listed { name: file.name.clone(), description: .Some(file.description.clone()), installed: installed.contains(file.name) })
+    }
+    for skill in included(cli.name, sync.include, sync.cwd.clone() ?? package_root(program)) {
+        if !out.any({ item => item.name == skill.name }) {
+            out.push(Listed { name: skill.name.clone(), description: skill.description.clone(), installed: installed.contains(skill.name) })
+        }
+    }
+    out.sort_by { a, b => incur.js.locale_compare(a.name, b.name) }
+    out
+}
+
+/// An installed skill.
+pub struct Synced {
+    /// The skill name.
+    pub name: str
+    /// The frontmatter description.
+    pub description: Option<str> = .None
+}
+
+/// Where a skill was installed for an agent.
+pub struct AgentInstall {
+    /// The agent's display name.
+    pub agent: str
+    /// The installed path.
+    pub path: str
+    /// How it was installed: `symlink`, or `copy` where links cannot be created.
+    pub mode: str
+}
+
+/// The result of `add`.
+pub struct Added {
+    /// The synced skills, sorted by name.
+    pub skills: Vec<Synced>
+    /// The canonical install paths.
+    pub paths: Vec<str>
+    /// The installs for agents that do not read `.agents/skills`.
+    pub agents: Vec<AgentInstall>
+}
+
+/// Generates and installs skills. `depth` is a JavaScript number, as `incur.skill.split` takes it.
+pub fn add(cli: incur.Cli, depth: f64, global: bool, program: Option<str>) -> Added
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { incur.Error } {
+    let sync = cli.options.sync.clone() ?? incur.Sync {}
+    let cwd = working_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(cli.name)
+    let staging = std.path.join(std.sys.temp_dir(), "incur-skills-${cli.name}-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(staging, 0o700) catch { std.sys.IoError { .. } => fail incur.Error.new("Cannot write skills to $staging") }
+    defer remove_quiet(staging)
+    let skills: Vec<Synced> = []
+    for file in generated(cli, sync, depth) {
+        incur.update.write_file(std.path.join(std.path.join(staging, file.dir), "SKILL.md"), "${file.content}\n") catch {
+            std.sys.IoError { .. } => fail incur.Error.new("Cannot write skills to $staging"),
+        }
+        skills.push(Synced { name: file.name.clone(), description: .Some(file.description.clone()) })
+    }
+    for skill in included(cli.name, sync.include, sync.cwd.clone() ?? package_root(program)) {
+        // A skill that cannot be staged is left out, as in the reference.
+        incur.update.write_file("$staging/${skill.name}/SKILL.md", skill.content) catch { std.sys.IoError { .. } => continue }
+        if !skills.any({ item => item.name == skill.name }) { skills.push(Synced { name: skill.name.clone(), description: skill.description.clone() }) }
+    }
+    let (paths, agents) = install(staging, global, cwd)
+    let names: Vec<str> = []
+    for path in paths {
+        let name = base_name(path)
+        if !names.contains(name) { names.push(name) }
+    }
+    // Project installs keep their own metadata, so projects with same-named CLIs stay apart.
+    let file = meta_path(cli.name, if global { .None } else { .Some(cwd.clone()) })
+    if incur.update.read_json(file) is .Some(previous) {
+        for old in string_items(previous, "skills") {
+            if !names.contains(old) { remove(old, global, cwd) }
+        }
+    }
+    let all = paths.clone()
+    for agent in agents { all.push(agent.path.clone()) }
+    let meta = incur.Object.new()
+    meta.put_str("hash", incur.skill.hash(cli.manifest().commands))
+    meta.put("skills", incur.Value.from_strs(names))
+    meta.put("paths", incur.Value.from_strs(all))
+    meta.put_str("at", iso_now())
+    incur.update.write_file(file, "${incur.json.stringify(.Object(meta))}\n") catch {
+        std.sys.IoError { .. } => fail incur.Error.new("Cannot write $file"),
+    }
+    skills.sort_by { a, b => incur.js.locale_compare(a.name, b.name) }
+    Added { skills, paths, agents }
+}
+
+/// The current time as `Date.prototype.toISOString` formats it.
+priv fn iso_now() -> str needs { std.sys.Clock } {
+    let text = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
+    "${text[..text.len() - 6]}Z"
+}
+
+/// Walks up from the program's real directory to the nearest `package.json`, or returns the
+/// working directory.
+priv fn package_root(program: Option<str>) -> str needs { std.sys.Fs } {
+    if program is .Some(invoked) && incur.pm.real_path(invoked) is .Some(real) {
+        let dir = std.path.parent(real) ?? "/"
+        while std.path.parent_view(dir) is .Some(above) {
+            let parent = above.to_owned()
+            if exists("$dir/package.json") { return dir }
+            dir = parent
+        }
+    }
+    working_dir()
+}
+
+/// A coding agent that does not read `.agents/skills`.
+priv struct Agent {
+    name: str
+    /// The configuration directory whose existence shows the agent is installed.
+    dir: str
+    /// The configuration directory within a project.
+    project: str
+}
+
+/// The directory an agent reads skills from.
+priv fn Agent.skills_dir(agent: Agent, global: bool, cwd: str) -> str {
+    std.path.join(if global { agent.dir.clone() } else { std.path.join(cwd, agent.project) }, "skills")
+}
+
+/// Returns the installed agents that need links. Amp, Cline, Codex, Cursor, Gemini CLI, GitHub
+/// Copilot, Kimi CLI and OpenCode read `.agents/skills`, so they are not listed.
+priv fn linked_agents() -> Vec<Agent> needs { std.sys.Env, std.sys.Fs } {
+    let home = home()
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let claude = incur.js.trim(std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "").to_owned()
+    let known: Vec<(str, str, str)> = [
+        ("Claude Code", if claude.is_empty() { std.path.join(home, ".claude") } else { claude }, ".claude"),
+        ("Windsurf", std.path.join(home, ".codeium/windsurf"), ".windsurf"),
+        ("Continue", std.path.join(home, ".continue"), ".continue"),
+        ("Roo", std.path.join(home, ".roo"), ".roo"),
+        ("Kilo", std.path.join(home, ".kilocode"), ".kilocode"),
+        ("Goose", std.path.join(config, "goose"), ".goose"),
+        ("Augment", std.path.join(home, ".augment"), ".augment"),
+        ("Trae", std.path.join(home, ".trae"), ".trae"),
+        ("Junie", std.path.join(home, ".junie"), ".junie"),
+        ("Crush", std.path.join(config, "crush"), ".crush"),
+        ("Kiro CLI", std.path.join(home, ".kiro"), ".kiro"),
+        ("Qwen Code", std.path.join(home, ".qwen"), ".qwen"),
+        ("OpenHands", std.path.join(home, ".openhands"), ".openhands"),
+    ]
+    [Agent { name: a.0.clone(), dir: a.1.clone(), project: a.2.clone() } for a in known if exists(a.1)]
+}
+
+/// Finds the skill directories (those with a `SKILL.md`) under the staging directory, and its own
+/// `SKILL.md`. Returns install names and directories.
+priv fn discover(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    visit(root, mut out)
+    if incur.update.read_file("$root/SKILL.md") is .Some(content) {
+        let name = sanitize(name_line(content) ?? "skill")
+        if !out.any({ found => found.0 == name }) { out.push((name, root.clone())) }
+    }
+    out
+}
+
+priv fn visit(dir: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind != .Dir { continue }
+        let sub = "$dir/${entry.name}"
+        if incur.update.read_file("$sub/SKILL.md") is .Some(content) { out.push((sanitize(name_line(content) ?? entry.name), sub.clone())) }
+        visit(sub, mut out)
+    }
+}
+
+/// Returns the raw value of the first `name:` line, as `/^name:\s*(.+)$/m` captures it: white
+/// space after the colon may span lines.
+priv fn name_line(content: str) -> Option<str> {
+    let lines = content.replace("\r", "\n").split("\n")
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("name:") { continue }
+        let value = incur.js.trim(lines[i][5..]).to_owned()
+        for j in i + 1..lines.len() {
+            if !value.is_empty() { break }
+            value = incur.js.trim(lines[j]).to_owned()
+        }
+        if !value.is_empty() { return .Some(value) }
+    }
+    .None
+}
+
+/// Makes a skill name safe as a directory name.
+priv fn sanitize(name: str) -> str {
+    let safe = incur.js.trim(name).to_owned().replace("/", "-").replace("\\", "-").replace("..", "")
+    incur.js.slice_utf16(std.utf16.utf8_to_utf16(safe), 0, 255)
+}
+
+/// Copies each staged skill to `.agents/skills` and links it for detected agents. Returns the
+/// canonical paths and the agent installs.
+priv fn install(source: str, global: bool, cwd: str) -> (Vec<str>, Vec<AgentInstall>) needs { std.sys.Env, std.sys.Fs } {
+    let base = std.path.join(if global { home() } else { cwd.clone() }, ".agents/skills")
+    let agents = linked_agents()
+    let paths: Vec<str> = []
+    let installs: Vec<AgentInstall> = []
+    for (name, dir) in discover(source) {
+        let canonical = std.path.join(base, name)
+        remove_quiet(canonical)
+        copy_skill(dir, canonical) catch { std.sys.IoError { .. } => continue }
+        paths.push(canonical.clone())
+        for agent in agents {
+            let skills_dir = agent.skills_dir(global, cwd)
+            let link = std.path.join(skills_dir, name)
+            let target = resolve_parent(canonical)
+            // Where the agent's directory resolves to the canonical one, a link would replace the
+            // skill just written and point at itself.
+            if resolve_parent(link) == target { continue }
+            remove_quiet(link)
+            let mode = try {
+                std.sys.Fs.make_dir_all(skills_dir)?
+                std.sys.Fs.symlink(std.path.relative(resolve_parent(skills_dir), target), link)?
+                "symlink"
+            } catch {
+                // Windows, for one, has no links here.
+                std.sys.IoError { .. } => {
+                    copy_skill(canonical, link) catch { std.sys.IoError { .. } => continue }
+                    "copy"
+                }
+            }
+            installs.push(AgentInstall { agent: agent.name.clone(), path: link, mode })
+        }
+    }
+    (paths, installs)
+}
+
+/// Copies the `SKILL.md` of a skill directory, keeping its mode.
+priv fn copy_skill(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    let _ = std.sys.Fs.copy_file("$from/SKILL.md", "$to/SKILL.md")?
+}
+
+/// Removes a skill from `.agents/skills` and the skills directories of detected agents.
+priv fn remove(name: str, global: bool, cwd: str) needs { std.sys.Env, std.sys.Fs } {
+    remove_quiet("${std.path.join(if global { home() } else { cwd.clone() }, ".agents/skills")}/$name")
+    for agent in linked_agents() { remove_quiet("${agent.skills_dir(global, cwd)}/$name") }
+}
+
+/// Resolves a path through symlinks: the path itself, or its parent joined with its name, or the
+/// path unchanged.
+priv fn resolve_parent(path: str) -> str needs { std.sys.Fs } {
+    if incur.pm.real_path(path) is .Some(real) { return real }
+    let parent = std.path.parent(path) ?? ""
+    if incur.pm.real_path(parent) is .Some(real) { std.path.join(real, base_name(path)) } else { path.clone() }
+}
+
+/// The result of `register`.
+pub struct Registered {
+    /// The command agents run.
+    pub command: str
+    /// The agents the server was registered with.
+    pub agents: Vec<str>
+}
+
+/// Registers the CLI as an MCP server: with `add-mcp` through the package runner for every agent
+/// but Amp, and in Amp's `settings.json` directly. No `agents` means every agent.
+pub fn register(cli: incur.Cli, name: str, command: Option<str>, global: bool, agents: [str], program: Option<str>) -> Registered
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { incur.Error } {
+    let runner = incur.pm.runner(program)
+    let line = if command is .Some(given) { given.clone() } else { default_command(cli, runner, program)? }
+    // `add-mcp` does not support Amp. Its settings are checked first, so invalid settings fail
+    // before any agent is configured, and read again when written.
+    let amp_path = if global { std.path.join(home(), ".config/amp/settings.json") } else { std.path.join(working_dir(), ".amp/settings.json") }
+    let amp = agents.is_empty() || agents.any({ agent => agent == "amp" })
+    if amp { let _ = read_amp(amp_path)? }
+    let registered: Vec<str> = []
+    if !(agents.len() == 1 && agents[0] == "amp") {
+        let argv: Vec<str> = [runner, "add-mcp", line.clone(), "--name", name.clone(), "-y"]
+        if global { argv.push("-g") }
+        for agent in agents {
+            if agent == "amp" { continue }
+            argv.push("-a")
+            argv.push(agent.clone())
+        }
+        registered = configured_agents(incur.pm.exec(argv)?)
+    }
+    if amp && register_amp(amp_path, name, line)? { registered.push("Amp") }
+    Registered { command: line, agents: registered }
+}
+
+/// The agents `add-mcp` names in lines such as `│ ✓ Claude Code: ~/.claude.json │`.
+priv fn configured_agents(output: str) -> Vec<str> {
+    let agents: Vec<str> = []
+    for line in output.replace("✔", "✓").split("\n") {
+        let mark = line.rfind("✓") catch { NotFound {} => continue }
+        let rest = line[mark + 3..].clone().replace("│", "").replace("┃", "").replace("|", "")
+        let agent = incur.js.trim(rest.split(":")[0]).to_owned()
+        if !agent.is_empty() { agents.push(agent) }
+    }
+    agents
+}
+
+/// Reads Amp's settings, which are empty when the file is missing.
+priv fn read_amp(path: str) -> incur.Object needs { std.sys.Fs } fails { incur.Error } {
+    if !exists(path) { return incur.Object.new() }
+    if incur.update.read_json(path) is .Some(.Object(settings)) { return settings.clone() }
+    fail incur.Error.new("Invalid Amp settings at $path: expected a JSON object")
+}
+
+/// Returns a copy of an object property, or an empty object.
+priv fn object_at(o: incur.Object, key: str) -> incur.Object {
+    if o.get_view(key) is .Some(found) && found is .Object(inner) { inner.clone() } else { incur.Object.new() }
+}
+
+/// Adds the server to Amp's settings, keeping the other fields of an existing entry, or returns
+/// false when the command is empty.
+priv fn register_amp(path: str, name: str, command: str) -> bool needs { std.sys.Fs } fails { incur.Error } {
+    let tokens = split_command(command)
+    if tokens.is_empty() { return false }
+    let settings = read_amp(path)?
+    let servers = object_at(settings, "amp.mcpServers")
+    let server = object_at(servers, name)
+    server.put_str("command", tokens[0])
+    server.put("args", incur.Value.from_strs(tokens.view_of()[1..]))
+    servers.put(name, .Object(server))
+    settings.put("amp.mcpServers", .Object(servers))
+    incur.update.write_file(path, "${incur.json.stringify_pretty(incur.json.normalize(.Object(settings)))}\n") catch {
+        std.sys.IoError { .. } => fail incur.Error.new("Cannot write $path"),
+    }
+    true
+}
+
+/// Splits a command line on spaces, keeping quoted text together.
+priv fn split_command(input: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let current: str = ""
+    let quote: u32 = 0
+    for c in input.chars() {
+        let scalar: u32 = c
+        if quote != 0 {
+            if scalar == quote { quote = 0 } else { current.push_char(c) }
+        } else if scalar == '"' || scalar == '\'' {
+            quote = scalar
+        } else if scalar != ' ' {
+            current.push_char(c)
+        } else if !current.is_empty() {
+            tokens.push(current)
+            current = ""
+        }
+    }
+    if !current.is_empty() { tokens.push(current) }
+    tokens
+}
+
+/// Returns the default MCP command: `<name> --mcp` when the program is expected on `PATH` or the
+/// name cannot be run by a package runner, else `<runner> <specifier> --mcp`.
+priv fn default_command(cli: incur.Cli, runner: str, program: Option<str>) -> str needs { std.sys.Fs } fails { incur.Error } {
+    let specifier = package_specifier(cli)?
+    let bare = is_on_path(cli.name, cli.options.package.clone() ?? cli.name, program) || cli.options.package.is_none() && !is_package_name(cli.name)
+    if bare { "${cli.name} --mcp" } else { "$runner $specifier --mcp" }
+}
+
+/// Whether the program is expected on `PATH`: a dependency's entry outside `node_modules/.bin`
+/// that the project does not depend on, or a program file named after the CLI.
+priv fn is_on_path(name: str, package: str, program: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(invoked) = program else { return false }
+    let marker = "/node_modules/"
+    if (invoked.rfind(marker) ?? 0) > 0 {
+        let at = invoked.rfind(marker) ?? 0
+        let entry = invoked[at + marker.len()..].clone()
+        if !entry.is_empty() { return !entry.starts_with(".bin/") && !depends_on(invoked[..at], package) }
+    }
+    let file = base_name(invoked)
+    file == name || file == "$name.cmd" || file == "$name.ps1"
+}
+
+/// Whether the project at `root` lists the package as a dependency of any kind.
+priv fn depends_on(root: str, package: str) -> bool needs { std.sys.Fs } {
+    let .Some(metadata) = incur.update.read_json("$root/package.json") else { return false }
+    for field in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+        if metadata.get_view(field) is .Some(listed) && listed.get_view(package).is_some() { return true }
+    }
+    false
+}
+
+/// Whether a name is a safe npm package name, such as `my-cli` or `@scope/my-cli`.
+pub fn is_package_name(name: str) -> bool { matches(PACKAGE_NAME, name) }
+
+/// Returns what a package runner runs: the CLI name, or `package` or `package@version` after
+/// validating both.
+priv fn package_specifier(cli: incur.Cli) -> str fails { incur.Error } {
+    let .Some(package) = cli.options.package else { return cli.name.clone() }
+    if !is_package_name(package) { fail incur.Error.new("Invalid npm package name: $package") }
+    let .Some(version) = cli.options.version else { return package.clone() }
+    if !matches(EXACT_VERSION, version) { fail incur.Error.new("Invalid exact package version: $version") }
+    "$package@$version"
+}
+
+/// Returns the stale-skills suggestion when installed skills were generated from different
+/// commands, or `.None`.
+pub fn stale_notice(cli: incur.Cli, display_name: str, program: Option<str>) -> Option<incur.FormattedCtaBlock> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = working_dir()
+    // Skills installed in this project take precedence over global ones.
+    let global = installed_skills(cli.name, cwd, false).is_empty()
+    if global && installed_skills(cli.name, cwd, true).is_empty() { return .None }
+    let .Some(meta) = incur.update.read_json(meta_path(cli.name, if global { .None } else { .Some(cwd) })) else { return .None }
+    let .Some(stored) = incur.non_empty(meta.get_str("hash")) else { return .None }
+    if incur.skill.hash(cli.manifest().commands) == stored { return .None }
+    let launched = std.sys.Env.var_non_empty("npm_config_user_agent").is_some() || std.sys.Env.var_non_empty("npm_execpath").is_some()
+    let command = if launched && (cli.options.package.is_some() || is_package_name(cli.name)) {
+        // An invalid package falls back to the display name.
+        try { "${incur.pm.runner(program)} ${package_specifier(cli)?}" } catch { incur.Error { .. } => display_name.clone() }
+    } else {
+        display_name.clone()
+    }
+    .Some(incur.FormattedCtaBlock {
+        description: "Skills are out of date:",
+        commands: [incur.FormattedCta { command: "$command skills add${if global { "" } else { " --no-global" }}", description: .Some("sync outdated skills") }],
+    })
+}

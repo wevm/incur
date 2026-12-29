@@ -1,0 +1,217 @@
+/// Commands generated from a remote MCP server's tools, over its streamable-HTTP endpoint.
+///
+/// A server that lists exactly the four discovery tools (`search_tools`, `get_tool_details`,
+/// `call_read_tool`, `call_write_tool`) is browsed progressively; others list tools directly.
+namespace incur.mcp_source
+
+/// The protocol version this client requests.
+priv const PROTOCOL_VERSION: str = "2025-06-18"
+
+/// What a generated command needs to call its tool.
+pub struct Call {
+    /// The server's endpoint and headers.
+    pub source: incur.McpSource
+    /// The id of the session the server opened, if it keeps sessions.
+    pub session: Option<str> = .None
+    /// Whether tools are called through `call_read_tool` and `call_write_tool`.
+    pub progressive: bool = false
+    /// The remote tool's name.
+    pub name: str
+    /// Whether the remote tool is marked read-only.
+    pub read_only: bool = false
+}
+
+/// A connection to a remote server.
+priv struct Client {
+    source: incur.McpSource
+    /// The last session id the server returned.
+    session: Option<str> = .None
+    /// Whether initialization completed.
+    initialized: bool = false
+}
+
+/// Calls the tool of a generated command.
+pub fn run(call: Call, mut c: incur.Context) -> incur.Outcome needs { std.sys.Random, incur.Fetch } {
+    let arguments = incur.Object.new()
+    for input in [c.args.clone(), c.options.clone()] {
+        if input is .Object(given) {
+            for entry in given.entries { arguments.put(entry.key, entry.value.clone()) }
+        }
+    }
+    let params = call_params(call.name, .Object(arguments))
+    if call.progressive { params = call_params(if call.read_only { "call_read_tool" } else { "call_write_tool" }, params) }
+    let client = Client { source: call.source.clone(), session: call.session.clone(), initialized: true }
+    let result = try { client.request("tools/call", .Some(params))? } catch { e => return .Failure(e) }
+    if is_error(result) { return c.error("MCP_TOOL_ERROR", result_text(result)) }
+    let value = incur.json.normalize(result_value(result))
+    .Data { value: if value.is_null() { .None } else { .Some(value) }, cta: .None }
+}
+
+/// Connects to a remote server and registers its tools as commands on `group`.
+pub fn load(mut group: incur.Cli, source: incur.McpSource) needs { std.sys.Random, incur.Fetch } fails { incur.Error } {
+    let client = Client { source: source.clone() }
+    let info = incur.mcp.modern.object([("name", .Str("incur")), ("version", .Str("1.0.0"))])
+    let params = incur.mcp.modern.object([("protocolVersion", .Str(PROTOCOL_VERSION)), ("capabilities", incur.Value.empty_object()), ("clientInfo", info)])
+    let _ = client.request("initialize", .Some(params))?
+    client.initialized = true
+    let _ = client.request("notifications/initialized", .None)?
+    let tools = items_of(client.request("tools/list", .None)?, "tools")
+    let progressive = is_catalog(tools)
+    if progressive { tools = client.discover()? }
+    for tool in tools { register(mut group, client, tool, progressive) }
+}
+
+/// Whether the tools are exactly incur's four discovery tools.
+priv fn is_catalog(tools: [incur.Value]) -> bool {
+    let names = [tool.get_str("name") ?? "" for tool in tools]
+    names.len() == 4 && names.contains("search_tools") && names.contains("get_tool_details") && names.contains("call_read_tool") && names.contains("call_write_tool")
+}
+
+/// Pages through `search_tools` and fetches each tool's details.
+priv fn Client.discover(mut client: Client) -> Vec<incur.Value> needs { std.sys.Random, incur.Fetch } fails { incur.Error } {
+    let tools: Vec<incur.Value> = []
+    let offset = incur.Value.Int(0)
+    loop {
+        let search = client.call_tool("search_tools", incur.mcp.modern.object([("query", .Str("")), ("limit", .Int(20)), ("offset", offset.clone())]))?
+        for found in items_of(search, "tools") {
+            let .Some(name) = incur.non_empty(found.get_str("name")) else { continue }
+            let tool = client.call_tool("get_tool_details", incur.mcp.modern.object([("name", .Str(name))]))?
+            if incur.non_empty(tool.get_str("name")).is_some() { tools.push(tool) }
+        }
+        let .Some(next) = search.get_cloned("nextOffset") else { return tools }
+        if (next.as_f64() ?? 0.0) <= (offset.as_f64() ?? 0.0) { fail incur.Error.new("MCP tool catalog returned a non-advancing offset") }
+        offset = next
+    }
+}
+
+/// Calls a discovery tool and returns its value.
+priv fn Client.call_tool(mut client: Client, name: str, move arguments: incur.Value) -> incur.Value needs { std.sys.Random, incur.Fetch } fails { incur.Error } {
+    let result = client.request("tools/call", .Some(call_params(name, arguments)))?
+    if is_error(result) { fail incur.Error.new(incur.non_empty(.Some(result_text(result))) ?? "MCP tool failed: $name") }
+    result_value(result)
+}
+
+/// The params of a `tools/call`.
+priv fn call_params(name: str, move arguments: incur.Value) -> incur.Value {
+    incur.mcp.modern.object([("name", .Str(name.clone())), ("arguments", arguments)])
+}
+
+/// Sends one JSON-RPC message and returns its result.
+priv fn Client.request(mut client: Client, method: str, params: Option<incur.Value>) -> incur.Value needs { std.sys.Random, incur.Fetch } fails { incur.Error } {
+    let notification = method.starts_with("notifications/")
+    // A session outlives this process, and its request ids may not repeat.
+    let id = try { std.Uuid.v4()?.text() } catch { _ => fail incur.Error.new("no random bytes for a request id") }
+    let headers = incur.http.Headers {}
+    for header in client.source.headers { headers.set(header.name, header.value) }
+    headers.set("content-type", "application/json")
+    headers.set("accept", "application/json, text/event-stream")
+    if client.session is .Some(session) { headers.set("mcp-session-id", session) }
+    if client.initialized { headers.set("mcp-protocol-version", PROTOCOL_VERSION) }
+    let body = incur.Object.new()
+    body.put_str("jsonrpc", "2.0")
+    if !notification { body.put_str("id", id) }
+    body.put_str("method", method)
+    if params is .Some(given) { body.put("params", given.clone()) }
+    let sent = incur.http.Request { method: "POST", url: client.source.url.clone(), headers, body: .Some(incur.json.stringify(.Object(body))) }
+    let response = try { incur.Fetch.send(sent)? } catch { incur.FetchFailed {} => fail incur.Error.new("fetch failed") }
+    if response.headers.get("mcp-session-id") is .Some(session) && !session.is_empty() { client.session = .Some(session.to_owned()) }
+    if !response.is_ok() { fail incur.Error.new("MCP HTTP ${response.status}") }
+    if response.body.is_empty() || notification && response.status == 202 { return incur.Value.empty_object() }
+    let streamed = (response.headers.get("content-type") ?? "").contains("text/event-stream")
+    let message = if streamed { parse_events(response.body, if notification { .None } else { .Some(id) })? } else { parse(response.body)? }
+    if message.get_cloned("error") is .Some(error) && !error.is_null() {
+        fail incur.Error.new(if error.get_cloned("message") is .Some(text) { incur.json.to_text(text) } else { "MCP request failed" })
+    }
+    let result = message.get_cloned("result") ?? .Null
+    if result.is_null() { incur.Value.empty_object() } else { result }
+}
+
+priv fn parse(text: str) -> incur.Value fails { incur.Error } {
+    try { incur.json.parse(text)? } catch { e => fail incur.Error.new(e.message) }
+}
+
+/// Returns the message with the request's id from a server-sent event stream.
+priv fn parse_events(text: str, id: Option<str>) -> incur.Value fails { incur.Error } {
+    for event in text.replace("\r\n", "\n").split("\n\n") {
+        let data: Vec<str> = []
+        for line in event.split("\n") {
+            if line.starts_with("data:") { data.push(line[line.skip_bytes(5, { b => b == ' ' || b == '\t' })..].clone()) }
+        }
+        let joined = std.text.join(data, "\n")
+        if joined.is_empty() { continue }
+        let message = parse(joined)?
+        if id.is_none() || message.get_str("id") == id { return message }
+    }
+    fail incur.Error.new("MCP SSE response did not include the matching JSON-RPC message")
+}
+
+/// Whether a result's `isError` is truthy, as JavaScript reads it.
+priv fn is_error(result: incur.Value) -> bool {
+    match result.get_cloned("isError") ?? .Null {
+        .Null => false,
+        .Bool(flag) => flag,
+        .Str(text) => !text.is_empty(),
+        .Int(i) => i != 0,
+        .Float(f) => f != 0.0 && !f.is_nan(),
+        .BigInt(_) | .Array(_) | .Object(_) => true,
+    }
+}
+
+/// Copies the items of an array property, or returns none.
+priv fn items_of(value: incur.Value, key: str) -> Vec<incur.Value> {
+    if value.get_view(key) is .Some(found) && found is .Array(items) { items.clone() } else { [] }
+}
+
+/// Joins a result's text content.
+priv fn result_text(result: incur.Value) -> str {
+    let texts: Vec<str> = []
+    for item in items_of(result, "content") {
+        if item.get_str("type") == .Some("text") && incur.non_empty(item.get_str("text")) is .Some(text) { texts.push(text.clone()) }
+    }
+    std.text.join(texts, "\n")
+}
+
+/// Returns a result's data: structured content, a single text item parsed as JSON or kept as text,
+/// or every text item.
+priv fn result_value(result: incur.Value) -> incur.Value {
+    if result.get_cloned("structuredContent") is .Some(value) { return value.clone() }
+    let texts = [item.get_cloned("text") ?? .Null for item in items_of(result, "content") if item.get_str("type") == .Some("text")]
+    if texts.len() == 1 && texts[0] is .Str(text) { return incur.json.parse(text) ?? .Str(text.clone()) }
+    .Array(texts)
+}
+
+/// Registers one remote tool as a command.
+priv fn register(mut group: incur.Cli, client: Client, tool: incur.Value, progressive: bool) {
+    let .Some(name) = tool.get_str("name") else { return }
+    let annotations = tool.get_cloned("annotations") ?? .Null
+    let output = tool.get_cloned("outputSchema") ?? .Null
+    let call = Call {
+        source: client.source.clone(),
+        session: client.session.clone(),
+        progressive,
+        name: name.clone(),
+        read_only: annotations.get_cloned("readOnlyHint") is .Some(.Bool(true)),
+    }
+    group.command(name, incur.Command {
+        run: .RemoteTool(Box.new(call)),
+        description: tool.get_str("description"),
+        mcp: .Some(incur.Tool { annotations_json: if annotations.is_object() { .Some(annotations) } else { .None } }),
+        options: options_of(tool.get_cloned("inputSchema") ?? .Null),
+        output: if output.get_str("type") == .Some("object") { .Some(incur.json_schema.convert(output).to_type()) } else { .None },
+    })
+}
+
+/// Converts a tool's input properties to options, or `.None` without any.
+priv fn options_of(input: incur.Value) -> Option<incur.Type> {
+    let .Object(schema) = input else { return .None }
+    let properties = input.get_cloned("properties") ?? .Null
+    let .Object(given) = properties else { return .None }
+    let fields: Vec<incur.Field> = []
+    for entry in given.entries {
+        let node = incur.json_schema.convert(entry.value)
+        if !incur.json_schema.is_required(schema, entry.key) { node = node.optional() }
+        if entry.value.get_str("description") is .Some(description) { node = node.describe(description) }
+        fields.push(incur.Field.new(entry.key, node.coerce_if_needed().to_type()))
+    }
+    if fields.is_empty() { .None } else { .Some(incur.Type.object(fields)) }
+}

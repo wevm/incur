@@ -1,0 +1,159 @@
+/// TOON encoding, as `@toon-format/toon` writes it with its default options: two-space
+/// indentation, comma delimiters and no key folding.
+namespace incur.toon
+
+/// Encodes a value as TOON. Scalars format as `String(value)`, as incur's formatter does.
+pub fn encode(value: incur.Value) -> str {
+    let lines: Vec<str> = []
+    match value {
+        .Array(items) => array_lines(mut lines, "", items, 0),
+        .Object(object) => object_lines(mut lines, object, 0),
+        _ => return incur.json.to_text(value),
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn is_primitive(value: incur.Value) -> bool { !value.is_array() && !value.is_object() }
+
+priv fn line(mut lines: Vec<str>, depth: u64, content: str) { lines.push("${incur.js.spaces(depth * 2)}$content") }
+
+priv fn object_lines(mut lines: Vec<str>, object: incur.Object, depth: u64) {
+    for entry in object.entries {
+        let label = key(entry.key)
+        match entry.value {
+            .Array(items) => array_lines(mut lines, label, items, depth),
+            .Object(nested) => {
+                line(mut lines, depth, "$label:")
+                object_lines(mut lines, nested, depth + 1)
+            }
+            _ => line(mut lines, depth, "$label: ${primitive(entry.value)}"),
+        }
+    }
+}
+
+/// Encodes an array under an encoded key, which is empty for arrays without one.
+priv fn array_lines(mut lines: Vec<str>, label: str, items: Vec<incur.Value>, depth: u64) {
+    if items.is_empty() {
+        line(mut lines, depth, if label.is_empty() { "[]" } else { "$label: []" })
+        return
+    }
+    if items.all({ item => is_primitive(item) }) {
+        line(mut lines, depth, "$label${inline_array(items)}")
+        return
+    }
+    let fields = shared_keys(items)
+    if fields.is_empty() {
+        line(mut lines, depth, "$label[${items.len()}]:")
+        for item in items { list_item(mut lines, item, depth + 1) }
+        return
+    }
+    let names = std.text.join([key(field) for field in fields], ",")
+    line(mut lines, depth, "$label[${items.len()}]{$names}:")
+    for item in items {
+        let cells: Vec<str> = []
+        for field in fields {
+            if item.get_view(field) is .Some(cell) { cells.push(primitive(cell)) }
+        }
+        line(mut lines, depth + 1, std.text.join(cells, ","))
+    }
+}
+
+/// Encodes an array of primitives after its key, such as `[2]: a,b`.
+priv fn inline_array(items: Vec<incur.Value>) -> str {
+    if items.is_empty() { "[0]:" } else { "[${items.len()}]: ${std.text.join([primitive(item) for item in items], ",")}" }
+}
+
+/// Returns the keys of a table's columns, or nothing unless every item is an object with the
+/// same keys and primitive values.
+priv fn shared_keys(items: Vec<incur.Value>) -> Vec<str> {
+    let .Object(first) = items[0] else { return [] }
+    for item in items {
+        let .Object(object) = item else { return [] }
+        if object.len() != first.len() { return [] }
+        for entry in object.entries {
+            if !is_primitive(entry.value) || !first.contains(entry.key) { return [] }
+        }
+    }
+    [entry.key.clone() for entry in first.entries]
+}
+
+priv fn list_item(mut lines: Vec<str>, value: incur.Value, depth: u64) {
+    match value {
+        .Array(items) => {
+            if items.all({ item => is_primitive(item) }) {
+                line(mut lines, depth, "- ${inline_array(items)}")
+                return
+            }
+            line(mut lines, depth, "- [${items.len()}]:")
+            for item in items { list_item(mut lines, item, depth + 1) }
+        }
+        .Object(object) => {
+            if object.is_empty() {
+                line(mut lines, depth, "-")
+                return
+            }
+            // The marker takes the place of the first field's innermost indentation.
+            let first = lines.len()
+            object_lines(mut lines, object, depth + 1)
+            let content = lines[first][depth * 2 + 2..].clone()
+            lines[first] = "${incur.js.spaces(depth * 2)}- $content"
+        }
+        _ => line(mut lines, depth, "- ${primitive(value)}"),
+    }
+}
+
+priv fn primitive(value: incur.Value) -> str {
+    if value is .Str(text) && !is_safe_unquoted(text) { quote(text) } else { incur.json.to_text(value) }
+}
+
+/// Encodes a key, quoting it unless it matches `/^[A-Z_][\w.]*$/i`.
+priv fn key(text: str) -> str {
+    let end = text.skip_bytes(0, { b => incur.js.is_alphanumeric(b) || b == '_' || b == '.' })
+    if !text.is_empty() && end == text.len() && !incur.js.is_digit(text.byte(0)) && text.byte(0) != '.' { text.clone() } else { quote(text) }
+}
+
+priv fn quote(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        let scalar: u32 = c
+        match scalar {
+            '\\' => out.push("\\\\"),
+            '"' => out.push("\\\""),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            low if low < 0x20 => {
+                out.push("\\u")
+                out.push_hex_u64(low.to_u64(), 4)
+            }
+            _ => out.push_char(c),
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Whether a string encodes unquoted without changing meaning.
+priv fn is_safe_unquoted(text: str) -> bool {
+    if text.is_empty() || text.byte(0) == '-' || text.len() != incur.js.trim(text).len() { return false }
+    if text == "true" || text == "false" || text == "null" || is_numeric_like(text) { return false }
+    text.skip_bytes(0, { b => b >= 0x20 && !(b == ':' || b == '"' || b == '\\' || b == '[' || b == ']' || b == '{' || b == '}' || b == ',') }) == text.len()
+}
+
+/// Matches `/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i`. Text with a leading `-` is quoted anyway.
+priv fn is_numeric_like(text: str) -> bool {
+    let end = text.skip_bytes(0, { b => incur.js.is_digit(b) })
+    if end == 0 { return false }
+    if end < text.len() && text.byte(end) == '.' {
+        let start = end + 1
+        end = text.skip_bytes(start, { b => incur.js.is_digit(b) })
+        if end == start { return false }
+    }
+    if end < text.len() && (text.byte(end) == 'e' || text.byte(end) == 'E') {
+        let start = end + 1
+        if start < text.len() && (text.byte(start) == '+' || text.byte(start) == '-') { start += 1 }
+        end = text.skip_bytes(start, { b => incur.js.is_digit(b) })
+        if end == start { return false }
+    }
+    end == text.len()
+}

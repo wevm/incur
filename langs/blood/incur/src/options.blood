@@ -1,0 +1,334 @@
+/// The command tree and the settings of a CLI.
+namespace incur
+
+/// A CLI: a router of commands, optionally with its own root command.
+pub struct Cli {
+    /// The CLI name.
+    pub name: str
+    /// Settings.
+    pub options: Options = Options {}
+    /// Commands in registration order.
+    pub commands: Vec<Named> = []
+    /// Middleware, which runs before every command. Returning an error stops the command.
+    pub middleware: Vec<fn(mut Context) -> Option<Error>> = []
+    /// MCP prompt templates.
+    pub prompts: Vec<incur.mcp.Prompt> = []
+    /// MCP resources at fixed URIs.
+    pub resources: Vec<incur.mcp.Resource> = []
+    /// MCP resource templates.
+    pub resource_templates: Vec<incur.mcp.ResourceTemplate> = []
+    /// MCP Apps.
+    pub apps: Vec<incur.mcp.App> = []
+    /// Where a generated group's commands come from.
+    pub source: Option<Source> = .None
+    /// Whether generated commands have been loaded.
+    pub loaded: bool = false
+}
+
+/// Where a generated group's commands come from.
+pub enum Source {
+    /// An OpenAPI document and the handler its operations call.
+    OpenApi(Gateway)
+    /// A remote MCP server.
+    Mcp(McpSource)
+}
+
+/// A named command tree entry.
+pub struct Named {
+    /// The name.
+    pub name: str
+    /// The entry.
+    pub entry: Entry
+}
+
+/// A command tree entry.
+pub enum Entry {
+    /// Another name for a sibling command. Holds the command's name.
+    Alias(str)
+    /// A command.
+    Command(Box<Command>)
+    /// A group of commands.
+    Group(Box<Cli>)
+    /// A command that forwards requests to an HTTP handler.
+    Gateway(Box<Gateway>)
+}
+
+/// Settings for `Cli.new`.
+pub struct Options {
+    /// Alternative binary names. Completions register every name.
+    pub aliases: Vec<str> = []
+    /// Text shown above root help.
+    pub banner: Option<Banner> = .None
+    /// Config-file option defaults.
+    pub config: Option<Config> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// CLI-level environment variables, parsed before middleware runs.
+    pub env: Option<Type> = .None
+    /// Default output format.
+    pub format: Option<Format> = .None
+    /// Global options available to every command.
+    pub globals: Option<Type> = .None
+    /// Default output policy, inherited by every command.
+    pub output_policy: Option<OutputPolicy> = .None
+    /// The root command, which runs when no subcommand matches.
+    pub root: Option<Command> = .None
+    /// Skill settings for `skills add` and `skills list`. `.None` disables skills.
+    pub sync: Option<Sync> = Option.Some(Sync {})
+    /// Self-update settings for `--update`. `.None` disables updates.
+    pub update: Option<Update> = Option.Some(Update {})
+    /// MCP server settings for `--mcp`, `mcp add` and `/mcp` over HTTP. On a mounted group,
+    /// `.None` hides the group's commands from MCP.
+    pub mcp: Option<Mcp> = Option.Some(Mcp {})
+    /// The npm package that distributes the CLI, used by `mcp add` and stale-skill hints.
+    pub package: Option<str> = .None
+    /// A root HTTP handler: invocations that match no command become requests to it.
+    pub fetch: Option<incur.fetch.Source> = .None
+    /// An OpenAPI document whose operations become commands calling `fetch`.
+    pub openapi: Option<incur.openapi.Spec> = .None
+    /// How OpenAPI operations become commands.
+    pub openapi_config: incur.openapi.Config = incur.openapi.Config {}
+    /// Default variables, which middleware may replace.
+    pub vars: Object = Object {}
+    /// Version.
+    pub version: Option<str> = .None
+}
+
+/// Who sees the banner.
+@derive(Copy, Eq)
+pub enum BannerMode {
+    /// Everyone.
+    All
+    /// Agents only.
+    Agent
+    /// Terminals only.
+    Human
+}
+
+/// Text shown above root help.
+pub struct Banner {
+    /// The text. Empty text shows nothing.
+    pub text: str
+    /// Who sees it.
+    pub mode: BannerMode = BannerMode.All
+}
+
+/// Config-file option defaults.
+pub struct Config {
+    /// Global flag that names a config file, such as `config` for `--config <path>`.
+    pub flag: Option<str> = .None
+    /// Ordered search paths. The first existing file wins. Defaults to `<cli>.json`.
+    pub files: Vec<str> = []
+    /// Parses the config in place of the JSON default, such as for TOML files.
+    pub loader: Option<fn(ConfigFile) -> Result<Option<Value>, Error>> = .None
+}
+
+/// The file a config loader parses.
+pub struct ConfigFile {
+    /// The resolved path, or `.None` when no search path exists.
+    pub path: Option<str>
+    /// The contents, or `.None` when the file cannot be read as text.
+    pub text: Option<str>
+}
+
+/// Skill sync settings.
+pub struct Sync {
+    /// Text shown after `skills add` lists the synced skills.
+    pub body: Option<str> = .None
+    /// The command generated skill files show in place of the CLI name, such as
+    /// `bunx @scope/my-cli`. Skill names still derive from the CLI name.
+    pub command: Option<str> = .None
+    /// The directory `include` patterns resolve against. Defaults to the package root.
+    pub cwd: Option<str> = .None
+    /// Grouping depth for skill files.
+    pub depth: f64 = 1.0
+    /// Patterns of directories with extra `SKILL.md` files, such as `skills/*`, or `_root` for a
+    /// `SKILL.md` in the directory itself.
+    pub include: Vec<str> = []
+    /// Example prompts shown after `skills add` and `mcp add`.
+    pub suggestions: Vec<str> = []
+}
+
+/// Self-update settings. By default, updates resolve through the npm package that contains the
+/// program and run the detected package manager.
+pub struct Update {
+    /// Whether `Updater.check` finds the latest version.
+    pub custom_check: bool = false
+    /// Whether `Updater.install` installs it.
+    pub custom_install: bool = false
+    /// Whether installation finishes after the updating process exits.
+    pub deferred: bool = false
+    /// Minimum time between update checks, in milliseconds. Defaults to one day.
+    pub interval: Option<f64> = .None
+    /// The npm package to check. Defaults to the package containing the program.
+    pub package: Option<str> = .None
+}
+
+/// MCP server settings.
+pub struct Mcp {
+    /// Agents `mcp add` registers with by default.
+    pub agents: Vec<str> = []
+    /// Cache hints for lists and `server/discover` under MCP 2026-07-28.
+    pub cache: Option<incur.mcp.CacheHint> = .None
+    /// The command agents run. Defaults to `<name> --mcp` or a package runner invocation.
+    pub command: Option<str> = .None
+    /// Instructions describing how to use the server.
+    pub instructions: Option<str> = .None
+    /// The server name. Defaults to the CLI name.
+    pub name: Option<str> = .None
+    /// Whether `/mcp` over HTTP runs without sessions.
+    pub stateless: bool = true
+    /// A human-readable server title.
+    pub title: Option<str> = .None
+    /// Which commands become tools, and how clients discover them.
+    pub tools: incur.mcp.Filter = incur.mcp.Filter {}
+}
+
+/// A command backed by an HTTP handler. With `openapi`, the document's operations become a group
+/// of typed commands that call the handler instead.
+pub struct Gateway {
+    /// The handler requests go to.
+    pub fetch: incur.fetch.Source
+    /// Description.
+    pub description: Option<str> = .None
+    /// A path prefix for every request.
+    pub base_path: Option<str> = .None
+    /// Output policy.
+    pub output_policy: Option<OutputPolicy> = .None
+    /// An OpenAPI document describing the handler.
+    pub openapi: Option<incur.openapi.Spec> = .None
+    /// How OpenAPI operations become commands.
+    pub openapi_config: incur.openapi.Config = incur.openapi.Config {}
+    /// Whether generated OpenAPI commands are MCP tools.
+    pub mcp: bool = true
+}
+
+/// A group of commands generated from a remote MCP server's tools. The server is contacted the
+/// first time an invocation reaches the group.
+pub struct McpSource {
+    /// The server's streamable-HTTP endpoint.
+    pub url: str
+    /// Description.
+    pub description: Option<str> = .None
+    /// Headers sent with every request.
+    pub headers: Vec<incur.http.Header> = []
+    /// Output policy.
+    pub output_policy: Option<OutputPolicy> = .None
+}
+
+/// Returns a CLI.
+pub fn Cli.new(name: str, move options: Options = Options {}) -> Cli { Cli { name: name.clone(), options } }
+
+/// Registers a command and its aliases.
+pub fn Cli.command(mut cli: Cli, name: str, move command: Command) {
+    for alias in command.aliases { cli.put(alias, .Alias(name.clone())) }
+    cli.put(name, .Command(Box.new(move command)))
+}
+
+/// Changes a registered command, such as to give a declared one an `output` schema, examples or
+/// middleware. `path` names the command, such as `pr list`, or is empty for the root command.
+pub fn Cli.configure(mut cli: Cli, path: str, change: (mut Command) -> ()) fails { std.NotFound } {
+    if path.is_empty() {
+        let .Some(root) = cli.options.root.clone() else { fail std.NotFound {} }
+        change(mut root)
+        cli.options.root = .Some(root)
+        return
+    }
+    let end = path.find(" ") ?? path.len()
+    let .Some(i) = index_of(cli.commands, path[..end]) else { fail std.NotFound {} }
+    let rest = if end < path.len() { path[end + 1..].clone() } else { "" }
+    match cli.commands[i].entry {
+        .Command(command) if rest.is_empty() => {
+            let changed = command.get()
+            change(mut changed)
+            cli.commands[i].entry = .Command(Box.new(changed))
+        }
+        .Group(group) => {
+            let child = group.get()
+            child.configure(rest, change)?
+            cli.commands[i].entry = .Group(Box.new(child))
+        }
+        _ => fail std.NotFound {}
+    }
+}
+
+/// Mounts another CLI as a command group. A CLI with a root command and no subcommands mounts as
+/// a command, keeping its aliases.
+pub fn Cli.group(mut cli: Cli, move child: Cli) {
+    // Linked commands need their apps, so mounting carries them over.
+    cli.apps.append_cloned(child.apps)
+    child.options.root = child.root_command()
+    let name = child.name.clone()
+    if child.commands.is_empty() && child.options.root is .Some(root) {
+        cli.command(name, Command { aliases: child.options.aliases.clone(), ..root.clone() })
+        return
+    }
+    cli.put(name, .Group(Box.new(move child)))
+}
+
+/// Registers a command that forwards requests to an HTTP handler, as `curl`-style argv: path
+/// segments, `--key value` query parameters, `-X`, `-H` and `-d`. With `openapi`, it registers a
+/// group of commands generated from the document instead.
+pub fn Cli.gateway(mut cli: Cli, name: str, move gateway: Gateway) {
+    if gateway.openapi.is_none() {
+        cli.put(name, .Gateway(Box.new(move gateway)))
+        return
+    }
+    let child = Cli.new(name, Options {
+        description: gateway.description.clone(),
+        output_policy: gateway.output_policy,
+        mcp: if gateway.mcp { .Some(Mcp {}) } else { .None },
+        sync: .None,
+        update: .None,
+    })
+    child.source = .Some(.OpenApi(gateway))
+    cli.group(move child)
+}
+
+/// Registers a group of commands generated from a remote MCP server's tools.
+pub fn Cli.mcp_source(mut cli: Cli, name: str, move source: McpSource) {
+    let child = Cli.new(name, Options { description: source.description.clone(), output_policy: source.output_policy, sync: .None, update: .None })
+    child.source = .Some(.Mcp(source))
+    cli.group(move child)
+}
+
+/// Adds middleware, which runs before every command in registration order.
+pub fn Cli.use_middleware(mut cli: Cli, middleware: fn(mut Context) -> Option<Error>) { cli.middleware.push(middleware) }
+
+/// Registers an MCP prompt template clients can list, render and complete arguments for.
+pub fn Cli.prompt(mut cli: Cli, move prompt: incur.mcp.Prompt) { cli.prompts.push(prompt) }
+
+/// Registers an MCP resource clients can list and read at a fixed URI.
+pub fn Cli.resource(mut cli: Cli, move resource: incur.mcp.Resource) { cli.resources.push(resource) }
+
+/// Registers an MCP resource template, such as `docs://{section}/{page}`.
+pub fn Cli.resource_template(mut cli: Cli, move template: incur.mcp.ResourceTemplate) { cli.resource_templates.push(template) }
+
+/// Registers an MCP App: an HTML view at a `ui://` URI that hosts render for commands linking to
+/// it with `Tool.app`.
+pub fn Cli.app(mut cli: Cli, move app: incur.mcp.App) { cli.apps.push(app) }
+
+/// Inserts an entry, replacing an existing one in place.
+pub fn Cli.put(mut cli: Cli, name: str, move entry: Entry) {
+    for i in 0..cli.commands.len() {
+        if cli.commands[i].name == name {
+            cli.commands[i].entry = move entry
+            return
+        }
+    }
+    cli.commands.push(Named { name: name.clone(), entry })
+}
+
+/// Returns the root command with the CLI description as its fallback.
+pub fn Cli.root_command(cli: Cli) -> Option<Command> {
+    let .Some(root) = cli.options.root else { return .None }
+    .Some(Command { description: if root.description.is_some() { root.description.clone() } else { cli.options.description.clone() }, ..root.clone() })
+}
+
+/// Returns the position of the entry with a name.
+pub fn index_of(commands: [Named], name: str) -> Option<u64> {
+    for i in 0..commands.len() {
+        if commands[i].name == name { return .Some(i) }
+    }
+    .None
+}

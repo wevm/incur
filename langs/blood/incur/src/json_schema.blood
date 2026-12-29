@@ -1,0 +1,283 @@
+/// Converts JSON Schema documents, such as OpenAPI parameters and MCP tool input schemas, to incur
+/// schemas, as Zod's `z.fromJSONSchema` does. Each converted node also records the JSON Schema Zod
+/// would emit for it, so `--schema`, help and MCP listings match TypeScript.
+///
+/// Supported: `type` (including lists of types), `enum`, `const`, `anyOf` and `oneOf`, string
+/// bounds, `pattern` and the `date-time`, `date` and `time` formats, number bounds, object
+/// `properties`, `required` and `additionalProperties`, array `items` and bounds, `description`,
+/// `default`, and unrecognized keys, which are kept as metadata. Other formats accept any string,
+/// and other keywords are ignored.
+namespace incur.json_schema
+
+/// The Zod wrapper around a converted node.
+@derive(Copy, Eq)
+pub enum Wrapper { None, Optional, Default }
+
+/// A converted node: its validation semantics and how Zod builds its JSON Schema.
+pub struct Schema {
+    /// Validation semantics, without `emitted`. Its description is the one Zod reports for this
+    /// exact node: wrapping a node hides the description of the node inside.
+    pub ty: incur.Type
+    /// The outermost Zod wrapper.
+    pub wrapper: Wrapper = Wrapper.None
+    /// The wrapped node.
+    pub inner: Option<Box<Schema>> = .None
+    /// The keys this node adds to its output JSON Schema. A wrapper's keys come before the wrapped
+    /// node's, and win.
+    pub output: incur.Object = incur.Object {}
+    /// The keys this node adds to its input JSON Schema.
+    pub input: incur.Object = incur.Object {}
+}
+
+/// Returns the incur schema, with the JSON Schema Zod emits.
+pub fn Schema.to_type(s: Schema) -> incur.Type {
+    incur.Type { emitted: .Some(Box.new(incur.Emitted { output: .Object(s.emit(.Output)), input: .Object(s.emit(.Input)) })), ..s.ty.clone() }
+}
+
+priv fn Schema.emit(s: Schema, side: incur.Side) -> incur.Object {
+    let out = if side == .Output { s.output.clone() } else { s.input.clone() }
+    if s.inner is .Some(inner) {
+        for entry in inner.view().emit(side).entries {
+            if !out.contains(entry.key) { out.entries.push(entry.clone()) }
+        }
+    }
+    out
+}
+
+/// Returns the node made optional, as `.optional()` does.
+pub fn Schema.optional(s: Schema) -> Schema {
+    let ty = s.ty.clone().with_optional()
+    ty.description = .None
+    Schema { ty, wrapper: .Optional, inner: .Some(Box.new(s.clone())) }
+}
+
+/// Returns the node with a description, as `.describe()` does.
+pub fn Schema.describe(s: Schema, description: str) -> Schema {
+    let out = s.clone()
+    out.ty.description = .Some(description.clone())
+    out.annotate("description", incur.Value.from_str(description))
+    out
+}
+
+/// Sets a key on both sides.
+priv fn Schema.annotate(mut s: Schema, key: str, value: incur.Value) {
+    s.output.put(key, value.clone())
+    s.input.put(key, value.clone())
+}
+
+/// Converts numbers and booleans, plain or optional, to coercing schemas, as incur's
+/// `coerceIfNeeded` does for values that arrive as strings. A union with a number or boolean
+/// option becomes a coerced number or boolean.
+pub fn Schema.coerce_if_needed(s: Schema) -> Schema {
+    if s.wrapper == .Optional && s.inner is .Some(inner) {
+        let wrapped = inner.view()
+        let .Some(coerced) = wrapped.coerced() else { return s.clone() }
+        return redescribe(coerced.optional(), if s.ty.description.is_some() { s.ty.description.clone() } else { wrapped.ty.description.clone() })
+    }
+    let .Some(coerced) = s.coerced() else { return s.clone() }
+    redescribe(coerced, s.ty.description)
+}
+
+/// Moves a description to a replacement node, unless it is empty.
+priv fn redescribe(s: Schema, description: Option<str>) -> Schema {
+    if incur.non_empty(description) is .Some(text) { s.describe(text) } else { s.clone() }
+}
+
+/// The coercing schema of an unwrapped node, or `.None` when it needs no coercion.
+priv fn Schema.coerced(s: Schema) -> Option<Schema> {
+    if s.wrapper != .None { return .None }
+    let number = false
+    let boolean = false
+    match s.ty.kind {
+        .Integer(_) | .Number(_) => number = true,
+        .Boolean => boolean = true,
+        .Union(options) => for option in options {
+            // Options with a default or `.optional()` are wrapped, which hides their type.
+            if option.default.is_some() || option.optional { continue }
+            if option.kind is .Number(_) | .Integer(_) { number = true }
+            if option.kind is .Boolean { boolean = true }
+        },
+        _ => {}
+    }
+    if number { return .Some(node(incur.Type.number().with_coerce())) }
+    if boolean { return .Some(node(incur.Type.boolean().with_coerce())) }
+    .None
+}
+
+/// Returns a node without wrappers whose JSON Schema is the derived one.
+priv fn node(move ty: incur.Type) -> Schema {
+    let output = object_of(ty.json_schema(.Output))
+    let input = object_of(ty.json_schema(.Input))
+    Schema { ty, output, input }
+}
+
+priv fn object_of(value: incur.Value) -> incur.Object { if value is .Object(o) { o.clone() } else { incur.Object.new() } }
+
+/// Converts a JSON Schema to a node, as `z.fromJSONSchema` does.
+pub fn convert(value: incur.Value) -> Schema {
+    // `true` and other non-object schemas accept anything.
+    let .Object(object) = value else { return node(incur.Type.unknown()) }
+    let s = convert_base(object)
+    for key in ["anyOf", "oneOf"] {
+        let .Some(.Array(options)) = object.get_view(key) else { continue }
+        s = node(incur.Type.new(.Union([convert(option).to_type() for option in options])))
+        // Validation accepts any match, while the emitted schema keeps the original keyword.
+        s.output.entries[0].key = key.clone()
+        s.input.entries[0].key = key.clone()
+    }
+    // Zod adds the core keywords it keeps before the keys it does not recognize.
+    let metadata = incur.Object.new()
+    for key in KEPT {
+        if object.get_view(key) is .Some(kept) { metadata.put(key, kept.to_owned()) }
+    }
+    for entry in object.entries {
+        if !is_recognized(entry.key) { metadata.put(entry.key, entry.value.clone()) }
+    }
+    if metadata.is_empty() { return s }
+    // Registering metadata replaces the description Zod registered for the same node.
+    s.ty.description = .None
+    s.output.entries.retain { entry => entry.key != "description" }
+    s.input.entries.retain { entry => entry.key != "description" }
+    for entry in metadata.entries { s.annotate(entry.key, entry.value) }
+    if metadata.get_view("deprecated") is .Some(.Bool(deprecated)) { s.ty.deprecated = deprecated }
+    s
+}
+
+/// Recognized keywords Zod keeps as metadata, in the order it adds them.
+priv const KEPT: [str; 10] = [
+    "$$id", "id", "$$comment", "$$anchor", "$$vocabulary", "$$dynamicRef", "$$dynamicAnchor", "contentEncoding", "contentMediaType", "contentSchema",
+]
+
+/// Whether the conversion handles a key itself, so that it is not kept as unrecognized metadata.
+priv fn is_recognized(key: str) -> bool {
+    match key {
+        "$$schema" | "$$ref" | "$$defs" | "definitions" | "type" | "enum" | "const" | "anyOf" | "oneOf" | "allOf" | "not" => true,
+        "properties" | "required" | "additionalProperties" | "patternProperties" | "propertyNames" | "minProperties" | "maxProperties" => true,
+        "items" | "prefixItems" | "additionalItems" | "minItems" | "maxItems" | "uniqueItems" | "contains" | "minContains" | "maxContains" => true,
+        "minLength" | "maxLength" | "pattern" | "format" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => true,
+        "description" | "default" | "unevaluatedItems" | "unevaluatedProperties" | "if" | "then" | "else" => true,
+        "dependentSchemas" | "dependentRequired" | "nullable" | "readOnly" => true,
+        _ => std.slice.find_index(KEPT, { kept => kept == key }).is_some(),
+    }
+}
+
+/// Converts a schema without its composition keywords and metadata.
+priv fn convert_base(object: incur.Object) -> Schema {
+    if object.get_view("enum") is .Some(.Array(values)) {
+        if values.len() == 1 { return node(incur.Type.new(.Literal(values[0].clone()))) }
+        let names: Vec<str> = []
+        for value in values {
+            if value is .Str(name) { names.push(name.clone()) }
+        }
+        if !names.is_empty() && names.len() == values.len() { return node(incur.Type.one_of(names)) }
+        return node(incur.Type.new(.Union([node(incur.Type.new(.Literal(value.clone()))).to_type() for value in values])))
+    }
+    if object.get_view("const") is .Some(value) { return node(incur.Type.new(.Literal(value.to_owned()))) }
+    if object.get_view("type") is .Some(.Array(types)) {
+        if types.len() == 1 { return convert_base(with_type(object, types[0])) }
+        return node(incur.Type.new(.Union([convert_base(with_type(object, name)).to_type() for name in types])))
+    }
+    let .Some(.Str(name)) = object.get_view("type") else { return node(incur.Type.unknown()) }
+    let s = convert_named(object, name)
+    // The cases above return before Zod applies the description and default.
+    if object.get_view("description") is .Some(.Str(description)) && !description.is_empty() { s = s.describe(description.clone()) }
+    if object.get_view("default") is .Some(value) {
+        let ty = s.ty.clone().with_default(value.to_owned())
+        ty.description = .None
+        s = Schema { ty, wrapper: .Default, inner: .Some(Box.new(s.clone())) }
+        s.annotate("default", value.to_owned())
+    }
+    s
+}
+
+/// Returns a schema with `type` replaced.
+priv fn with_type(object: incur.Object, name: incur.Value) -> incur.Object {
+    let out = object.clone()
+    out.put("type", name.clone())
+    out
+}
+
+/// Converts a schema with one named type.
+priv fn convert_named(object: incur.Object, name: str) -> Schema {
+    match name {
+        "string" => node(incur.Type.new(.String {
+            bounds: bounds(object, "minLength", "maxLength"),
+            format: if object.get_view("format") is .Some(.Str(format)) { string_format(format) } else { .None },
+            patterns: if object.get_view("pattern") is .Some(.Str(pattern)) { [pattern.clone()] } else { [] },
+        })),
+        "integer" => {
+            // Bounds outside the safe integers never apply, because Zod's own are tighter.
+            let given = bounds(object, "minimum", "maximum")
+            if (given.min ?? 0.0) <= -incur.js.MAX_SAFE_INTEGER { given.min = .None }
+            if (given.max ?? 0.0) >= incur.js.MAX_SAFE_INTEGER { given.max = .None }
+            node(incur.Type.new(.Integer(given)))
+        }
+        "number" => node(incur.Type.new(.Number(bounds(object, "minimum", "maximum")))),
+        "boolean" => node(incur.Type.boolean()),
+        "null" => node(incur.Type.new(.Nil)),
+        "object" => convert_object(object),
+        "array" => {
+            // Zod reads the bounds of arrays that describe their items only.
+            let .Some(items) = object.get_view("items") else { return node(incur.Type.array(incur.Type.unknown())) }
+            node(incur.Type.array(convert(items.to_owned()).to_type()).with_bounds(bounds(object, "minItems", "maxItems")))
+        }
+        _ => node(incur.Type.unknown()),
+    }
+}
+
+priv fn bounds(object: incur.Object, min: str, max: str) -> incur.Bounds { incur.Bounds { min: number_at(object, min), max: number_at(object, max) } }
+
+priv fn number_at(object: incur.Object, key: str) -> Option<f64> { if object.get_view(key) is .Some(value) { value.as_f64() } else { .None } }
+
+priv fn convert_object(object: incur.Object) -> Schema {
+    let fields: Vec<incur.Field> = []
+    if object.get_view("properties") is .Some(.Object(properties)) {
+        for entry in properties.entries {
+            let field = convert(entry.value)
+            if !is_required(object, entry.key) { field = field.optional() }
+            fields.push(incur.Field.new(entry.key, field.to_type()))
+        }
+    }
+    let ty = incur.Type.object(fields)
+    let strict = object.get_view("additionalProperties") is .Some(.Bool(false))
+    ty.passthrough = !strict
+    let s = node(ty)
+    // A strict object rejects unknown keys on both sides; another schema describes them.
+    if strict { s.input.put("additionalProperties", .Bool(false)) }
+    if object.get_view("additionalProperties") is .Some(extra) && extra is .Object(_) {
+        let converted = convert(extra.to_owned()).to_type()
+        s.output.put("additionalProperties", converted.json_schema(.Output))
+        s.input.put("additionalProperties", converted.json_schema(.Input))
+    }
+    s
+}
+
+/// Whether an object schema lists a property as required.
+pub fn is_required(object: incur.Object, name: str) -> bool {
+    let .Some(.Array(required)) = object.get_view("required") else { return false }
+    for item in required {
+        if item is .Str(text) && text == name { return true }
+    }
+    false
+}
+
+/// The regular expression of Zod's ISO date.
+priv const DATE: str = r"(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))"
+
+/// The regular expression of Zod's ISO time.
+priv const TIME: str = r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?"
+
+/// Returns the check for a JSON Schema format, or `.None` for the formats this port accepts as is.
+priv fn string_format(format: str) -> Option<incur.StringFormat> {
+    match format {
+        "date-time" => .Some(incur.StringFormat {
+            name: "datetime",
+            json_name: .Some("date-time"),
+            pattern: "^${DATE}T(?:$TIME(?:Z))$$",
+            message: "Invalid ISO datetime",
+        }),
+        "date" => .Some(incur.StringFormat { name: "date", json_name: .Some("date"), pattern: "^$DATE$$", message: "Invalid ISO date" }),
+        "time" => .Some(incur.StringFormat { name: "time", json_name: .None, pattern: "^$TIME$$", message: "Invalid ISO time" }),
+        _ => .None,
+    }
+}

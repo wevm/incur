@@ -1,0 +1,51 @@
+/// Network access for incur CLIs, over Blood's `http` client.
+///
+/// Copy this file into a CLI that calls hosted APIs or remote MCP servers, or that looks for updates.
+/// It is no part of incur because Blood's TLS is pre-alpha and unaudited, and because it needs the
+/// `http` package and its grants, listed in `package.blood` and `workspace.blood` here.
+namespace examples.network
+
+/// Sends requests over the network. It follows redirects and reaches `http:` and private addresses,
+/// as JavaScript's `fetch` does.
+pub layer Fetch: incur.Fetch needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn send(request: incur.http.Request) -> incur.http.Response fails { incur.FetchFailed } {
+        provide {
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.Client.Redirects(http.RedirectConfig { max_redirects: 20 }),
+        } {
+            execute(request)?
+        }
+    }
+}
+
+/// Every service `serve` needs, with the network, for `provide` in a program's `main`.
+pub bundle Host = { std.sys.Host, http.DnsLookup, Fetch, incur.Updater.None }
+
+/// Sends a request through any HTTP client. Every failure reports as `fetch failed`.
+pub fn execute(request: incur.http.Request) -> incur.http.Response needs { http.Client } fails { incur.FetchFailed } {
+    let .Some(method) = method_of(request.method) else { fail incur.FetchFailed {} }
+    try {
+        // Ten seconds to connect and five minutes between bytes, the limits of Node's `fetch`.
+        let sent = http.ClientRequest.new(method, request.url)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 0 })
+        for header in request.headers.list { sent.headers.append(header.name, header.value)? }
+        if request.body is .Some(body) { sent.body = .Text { data: body.clone() } }
+        let reply = http.Client.execute(sent)?
+        let headers = incur.http.Headers {}
+        for header in reply.headers.entries() { headers.set(header.name, std.text.from_utf8_lossy(header.value.view_of())) }
+        incur.http.Response { status: reply.status, headers, body: std.text.from_utf8_lossy(reply.body.view_of()) }
+    } catch { _ => fail incur.FetchFailed {} }
+}
+
+priv fn method_of(name: str) -> Option<http.Method> {
+    match name {
+        "GET" => .Some(.Get),
+        "HEAD" => .Some(.Head),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "OPTIONS" => .Some(.Options),
+        _ => .None,
+    }
+}

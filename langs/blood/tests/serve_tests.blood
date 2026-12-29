@@ -1,0 +1,75 @@
+/// Contract tests for `incur.serve`, `Cli.configure` and `Context.emit`, whose results the
+/// differential suite does not see.
+namespace incur_tests.serving
+
+/// Process arguments for a test.
+priv layer Arguments(argv: Vec<str>): std.sys.Env {
+    fn var(name: str) -> Option<str> { .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { if i < argv.len() { .Some(argv[i].clone()) } else { .None } }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { if i < argv.len() { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(argv[i]))) } else { .None } }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+@derive(incur.Commands)
+pub struct Count {
+    /// Where to stop.
+    @incur.Commands(arg: true) pub to: u64
+    pub fail: bool = false
+}
+
+@derive(incur.Commands)
+pub enum Tools { Count(Count), Status }
+
+priv struct Served { out: str, exit: u8 }
+
+/// Serves `Tools` with arguments, and returns what it wrote before and after `count` finished.
+priv fn serve(argv: Vec<str>) -> Served fails { std.Malformed } {
+    provide {
+        Arguments(argv), std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None,
+    } {
+        let exit = incur.serve<Tools>(incur.Cli.new("tools"), { mut c, command => match command {
+            .Count(count) => {
+                for i in 1..=count.to { c.emit(i) }
+                c.emit(std.sys.Stdio.Capture.stdout_text() ?? "")
+                if count.fail { c.error("STOPPED", "stopped early") } else { incur.Outcome.none() }
+            }
+            .Status => c.ok("fine"),
+        } })
+        Served { out: std.sys.Stdio.Capture.stdout_text()?, exit }
+    }
+}
+
+test "serve reads the process arguments into the declared command" {
+    let served = serve(["status"])?
+    assert served.out == "fine\n" && served.exit == 0
+}
+
+test "emitted chunks are written while the command runs" {
+    // The last chunk repeats what was written before it.
+    assert serve(["count", "2"])?.out == "1\n2\n1\n2\n"
+}
+
+test "formats that need the whole result collect emitted chunks" {
+    assert serve(["count", "2", "--format", "json"])?.out == "[\n  1,\n  2,\n  \"\"\n]\n"
+}
+
+test "a failure after emitted chunks ends the stream" {
+    let served = serve(["count", "1", "--fail"])?
+    assert served.out.starts_with("1\n") && served.out.ends_with("Error (STOPPED): stopped early\n")
+    assert served.exit == 1
+}
+
+test "configure changes a nested command and refuses unknown ones" {
+    let cli = incur.Cli.new("root")
+    let tools = incur.Cli.new("tools")
+    incur.Commands.declare<Tools>(mut tools)
+    cli.group(tools)
+    cli.configure("tools count", { mut command => command.hint = .Some("Counts slowly.") })?
+    let hints = [info.hint.clone() for info in cli.manifest().commands if info.name == .Some("tools count")]
+    assert hints == [.Some("Counts slowly.")]
+    for path in ["", "tools", "tools nope", "tools count more", "nope"] {
+        assert (try cli.configure(path, { mut command => command.hint = .None })).is_err()
+    }
+}

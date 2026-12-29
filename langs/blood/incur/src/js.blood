@@ -1,0 +1,282 @@
+/// JavaScript string and number semantics that reach output.
+///
+/// The TypeScript package formats values with `String(number)`, `Number(string)` and
+/// `localeCompare`, and measures strings in UTF-16 code units. Every module that formats output
+/// calls these functions, so the Blood port prints the same bytes.
+namespace incur.js
+
+/// The largest integer a JavaScript number represents exactly.
+pub const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+/// Formats a number as ECMAScript `Number.prototype.toString` does.
+pub fn number_to_str(value: f64) -> str {
+    if value.is_nan() { return "NaN" }
+    if value.is_infinite() { return if value > 0.0 { "Infinity" } else { "-Infinity" } }
+    if value == 0.0 { return "0" }
+    // `Show` prints the shortest digits that round-trip, as `123.45` or `1.2345e-7`.
+    let shown = "${value.abs()}"
+    let mark = shown.find("e") ?? shown.len()
+    let exponent: i64 = if mark < shown.len() { std.num.parse_i64(shown[mark + 1..]) ?? 0 } else { 0 }
+    let digits: str = ""
+    let point: i64 = 0
+    let seen_point = false
+    let mantissa: [u8] = shown[..mark]
+    for b in mantissa {
+        if b == '.' {
+            seen_point = true
+            continue
+        }
+        if !seen_point { point += 1 }
+        digits.push_byte(b & 127)
+    }
+    // Leading zeros move the decimal point; trailing zeros are not significant.
+    let zeros = digits.skip_bytes(0, { b => b == '0' })
+    digits = digits[zeros..].trim_bytes({ b => b == '0' })
+    let n = point - zeros.to_i64() + exponent
+    let k = digits.len().to_i64()
+    let out: str = if value < 0.0 { "-" } else { "" }
+    if k <= n && n <= 21 {
+        out.push(digits)
+        out.push(std.text.repeat("0", (n - k).to_u64()))
+    } else if 0 < n && n <= 21 {
+        out.push(digits[..n.to_u64()])
+        out.push(".")
+        out.push(digits[n.to_u64()..])
+    } else if -6 < n && n <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-n).to_u64()))
+        out.push(digits)
+    } else {
+        out.push(digits[..1])
+        if k > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        out.push(if n - 1 < 0 { "e-" } else { "e+" })
+        out.push_i64((n - 1).abs())
+    }
+    out
+}
+
+/// Converts a string to a number as ECMAScript `Number(string)` does.
+pub fn to_number(input: str) -> f64 {
+    let text = trim(input)
+    if text.is_empty() { return 0.0 }
+    if text.len() >= 2 && text.byte(0) == '0' {
+        let radix: u64 = match text.byte(1) {
+            'x' | 'X' => 16,
+            'o' | 'O' => 8,
+            'b' | 'B' => 2,
+            _ => 0,
+        }
+        if radix != 0 { return radix_number(text[2..], radix) }
+    }
+    let negative = text.byte(0) == '-'
+    let unsigned = if negative || text.byte(0) == '+' { text[1..] } else { text[..] }
+    if unsigned == "Infinity" { return if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    if !is_decimal_literal(unsigned) { return std.f64.NAN }
+    let parsed = std.num.parse_f64(unsigned) ?? std.f64.NAN
+    if negative { -parsed } else { parsed }
+}
+
+priv fn radix_number(digits: str, radix: u64) -> f64 {
+    if digits.is_empty() { return std.f64.NAN }
+    let acc: f64 = 0.0
+    let bytes: [u8] = digits
+    for b in bytes {
+        let .Some(digit) = hex_digit(b) else { return std.f64.NAN }
+        if digit >= radix { return std.f64.NAN }
+        acc = acc * radix.to_f64() + digit.to_f64()
+    }
+    acc
+}
+
+/// The value of an ASCII hexadecimal digit.
+pub fn hex_digit(b: u8) -> Option<u64> {
+    match b {
+        x if x >= '0' && x <= '9' => .Some((x - '0').to_u64()),
+        x if x >= 'a' && x <= 'f' => .Some((x - 'a').to_u64() + 10),
+        x if x >= 'A' && x <= 'F' => .Some((x - 'A').to_u64() + 10),
+        _ => .None,
+    }
+}
+
+/// Whether `text` matches ECMAScript's `StrUnsignedDecimalLiteral` without `Infinity`.
+priv fn is_decimal_literal(text: str) -> bool {
+    let i = text.skip_bytes(0, { b => is_digit(b) })
+    let mantissa = i
+    if i < text.len() && text.byte(i) == '.' {
+        let end = text.skip_bytes(i + 1, { b => is_digit(b) })
+        mantissa += end - i - 1
+        i = end
+    }
+    if mantissa == 0 { return false }
+    if i < text.len() && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1
+        if i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+        let end = text.skip_bytes(i, { b => is_digit(b) })
+        if end == i { return false }
+        i = end
+    }
+    i == text.len()
+}
+
+/// Whether a byte is an ASCII digit.
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether a byte is an ASCII letter.
+pub fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+/// Whether a byte is an ASCII letter or digit.
+pub fn is_alphanumeric(b: u8) -> bool { is_digit(b) || is_letter(b) }
+
+/// Whether a code point is ECMAScript white space or a line terminator, as
+/// `String.prototype.trim` and `\s` match.
+pub fn is_whitespace(c: u32) -> bool {
+    c >= 0x09 && c <= 0x0d || c == 0x20 || c == 0xa0 || c == 0x1680 || c >= 0x2000 && c <= 0x200a
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+/// Trims ECMAScript white space from both ends, as `String.prototype.trim` does.
+pub fn trim(text: str) -> view str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let found = false
+    for c in text.chars() {
+        let scalar: u32 = c
+        let next = at + scalar_len(scalar)
+        if !is_whitespace(scalar) {
+            if !found { start = at }
+            found = true
+            end = next
+        }
+        at = next
+    }
+    text[start..end]
+}
+
+/// The UTF-8 length of a code point.
+pub fn scalar_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// The length of a string in UTF-16 code units, as `String.prototype.length` reports it.
+pub fn utf16_len(text: str) -> u64 {
+    let len: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes {
+        if b & 0xc0 != 0x80 { len += 1 }
+        if b >= 0xf0 { len += 1 }
+    }
+    len
+}
+
+/// Returns UTF-16 code units `start..end` of `units`, clamped to its length.
+pub fn slice_utf16(units: [u16], start: u64, end: u64) -> str {
+    let from = std.num.min(start, units.len())
+    let to = std.num.max(from, std.num.min(end, units.len()))
+    std.utf16.utf16_to_utf8_lossy(units[from..to])
+}
+
+/// Lowercases a string as `String.prototype.toLowerCase` does.
+pub fn lower(text: str) -> str { std.text.lower(text) }
+
+/// Converts a camelCase name to kebab-case.
+pub fn to_kebab(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4)
+    let bytes: [u8] = value
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte('-')
+            out.push_byte(std.text.ascii_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Compares strings as `String.prototype.localeCompare` does under the ICU root collation.
+///
+/// Compares case-insensitive primary weights first, where white space, punctuation and symbols
+/// sort before digits and digits before letters. Lowercase letters then sort before uppercase,
+/// and code points break remaining ties.
+pub fn locale_compare(a: str, b: str) -> Ordering {
+    let x = scalars(a)
+    let y = scalars(b)
+    let shared = std.num.min(x.len(), y.len())
+    for i in 0..shared {
+        let order = primary_weight(x[i]).cmp(primary_weight(y[i]))
+        if order != .Equal { return order }
+    }
+    if x.len() != y.len() { return x.len().cmp(y.len()) }
+    for i in 0..shared {
+        let order = is_upper(x[i]).cmp(is_upper(y[i]))
+        if order != .Equal { return order }
+    }
+    a.cmp(b)
+}
+
+/// The code points of a string.
+pub fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let scalar: u32 = c
+        out.push(scalar)
+    }
+    out
+}
+
+priv fn lower_scalar(c: u32) -> u32 {
+    let .Some(char) = std.text.Char.check(c) else { return c }
+    let lowered: u32 = std.text.lower_char(char)
+    lowered
+}
+
+priv fn is_upper(c: u32) -> bool { lower_scalar(c) != c }
+
+/// Root collation order of ASCII white space, punctuation and symbols.
+priv const SYMBOLS: str = "\t\n\u{b}\u{c}\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// The primary collation weight of a code point.
+priv fn primary_weight(c: u32) -> u32 {
+    if c >= 0x80 { return 1000 + c }
+    let b = c.to_u8()
+    if is_digit(b) { return 100 + c }
+    if is_letter(b) { return 200 + std.text.ascii_lower(b).to_u32() }
+    let symbols: [u8] = SYMBOLS
+    let at = symbols.find_byte(0, symbols.len(), b)
+    if at < symbols.len() { at.to_u32() } else { 1000 + c }
+}
+
+/// Resolves a `slice` bound as JavaScript does: truncated toward zero, counted from the end when
+/// negative, and clamped to `0..=len`. NaN resolves to 0.
+pub fn relative_index(value: f64, len: u64) -> u64 {
+    let truncated = if value.is_nan() { 0.0 } else { value.trunc() }
+    let index = if truncated < 0.0 { len.to_f64() + truncated } else { truncated }
+    std.f64.clamp(index, 0.0, len.to_f64()).to_u64()
+}
+
+/// The index JavaScript reads at `array[value]`: only exact non-negative integers below the
+/// length index an array.
+pub fn element(len: u64, value: f64) -> Option<u64> {
+    if value >= 0.0 && value.trunc() == value && value < len.to_f64() { .Some(value.to_u64()) } else { .None }
+}
+
+/// Parses a canonical array index, the keys JavaScript orders first.
+pub fn array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || key.len() > 1 && key.byte(0) == '0' { return .None }
+    if key.skip_bytes(0, { b => is_digit(b) }) != key.len() { return .None }
+    let index = std.num.parse_u64(key) ?? std.u64.MAX
+    if index < 4294967295 { .Some(index) } else { .None }
+}
+
+/// Pads `text` with spaces to a UTF-16 width.
+pub fn pad(text: str, width: u64) -> str {
+    let len = utf16_len(text)
+    let out = text.clone()
+    if len < width { out.push(std.text.repeat(" ", width - len)) }
+    out
+}
+
+/// Returns `count` spaces.
+pub fn spaces(count: u64) -> str { pad("", count) }

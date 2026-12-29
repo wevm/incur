@@ -1,0 +1,5 @@
+/// Contract tests and the differential suite in `langs/_differential`.
+Package {
+    name: "incur_tests"
+    deps: [Dep { name: "incur", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }]
+}
