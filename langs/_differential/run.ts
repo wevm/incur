@@ -7,9 +7,14 @@
  * working directory, a cleared environment, stub package-manager runners on `PATH`, `stdin` fed to
  * `--mcp`, and `requests` sent to `cli.fetch` instead of `serve`. See `langs/CONTRIBUTING.md`.
  *
+ * With `INCUR_PORT=<program>`, that program serves the cases instead, one process per case. It
+ * receives `{ cli, program, requests, tty }` as JSON and then the case's `argv`; `program` is the
+ * path the CLI pretends to be started as. `compare.ts` runs both and compares them.
+ *
  * Usage: `node --import tsx langs/_differential/run.ts [cases-file]` from any directory. The cases
  * file defaults to `cases.json` beside this script.
  */
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -50,6 +55,7 @@ type Result = {
 }
 
 const dir = path.dirname(url.fileURLToPath(import.meta.url))
+const port = process.env.INCUR_PORT && path.resolve(process.env.INCUR_PORT)
 const file = path.resolve(process.argv[2] ?? path.join(dir, 'cases.json'))
 process.chdir(dir)
 const cases = JSON.parse(fs.readFileSync(file, 'utf8')) as Case[]
@@ -99,6 +105,7 @@ async function run(c: Case, clis: Clis): Promise<Result> {
   let stderr = ''
   let exit = 0
   const env = c.env ?? {}
+  if (port) return runPort(c, { env, program: c.bin ?? 'run.ts' })
   // Completions read COMPLETE and _COMPLETE_INDEX, and `~` paths read HOME, from the process
   // environment.
   for (const key of ['COMPLETE', '_COMPLETE_INDEX', 'HOME'] as const) {
@@ -150,6 +157,15 @@ async function runSandboxed(c: Case, index: number): Promise<Result> {
   const input = new PassThrough()
   Object.defineProperty(process, 'stdin', { value: input, configurable: true })
 
+  if (port) {
+    const program = path.join(sandbox, c.bin ?? 'cli')
+    const input = (c.stdin ?? []).map(line).join('')
+    const { exit, stderr, stdout } = runPort(c, { env: { ...process.env }, input, program })
+    process.chdir(dir)
+    setEnv(original)
+    return { exit, files: tree(), stderr: normalize(stderr), stdout: normalize(stdout) }
+  }
+
   let stdout = ''
   let stderr = ''
   let exit = 0
@@ -191,12 +207,30 @@ async function runSandboxed(c: Case, index: number): Promise<Result> {
   return { exit, files: tree(), stderr: normalize(stderr), stdout: normalize(stdout) }
 }
 
+/** Serves a case with the port in a process of its own. */
+function runPort(
+  c: Case,
+  options: { env: NodeJS.ProcessEnv; input?: string | undefined; program: string },
+): Result {
+  const { cli, requests, tty } = c
+  const { env, input = '', program } = options
+  const args = [JSON.stringify({ cli, program, requests, tty }), ...c.argv]
+  const { error, status, stderr, stdout } = spawnSync(port!, args, { encoding: 'utf8', env, input })
+  if (error) throw error
+  return { exit: status ?? -1, stderr, stdout }
+}
+
+/** Renders a stdin line. */
+function line(value: unknown) {
+  return `${typeof value === 'string' ? value : JSON.stringify(value)}\n`
+}
+
 /** Writes stdin lines one at a time, waiting for each request's response, then closes stdin. */
 async function feed(input: PassThrough, lines: unknown[], output: () => string) {
-  for (const line of lines) {
-    const text = typeof line === 'string' ? line : JSON.stringify(line)
+  for (const value of lines) {
+    const text = line(value)
     const start = output().length
-    input.write(`${text}\n`)
+    input.write(text)
     const id = requestId(text)
     if (id === undefined) await sleep(20)
     else {
