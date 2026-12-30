@@ -322,7 +322,7 @@ blood run examples.api.main -- call incur/latest --filter-output version
 - Text is UTF-8, so an unpaired surrogate in JSON input becomes U+FFFD.
 - A global option that conflicts with a built-in flag is reported when the CLI is served.
 - A config file that cannot be read for a reason other than not existing reports a fixed message.
-- JSON Schemas from OpenAPI documents and MCP servers do not enforce that exactly one `oneOf` branch matches.
+- When the sides of an `allOf` fill in different defaults, the validation error omits its empty `fieldErrors`.
 - Windows is untested, and launching `.cmd` package managers does not work there.
 
 ## License

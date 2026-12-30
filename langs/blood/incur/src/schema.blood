@@ -28,6 +28,8 @@ pub struct Type {
     /// Whether `.optional()` wraps the default, so JSON Schema and help still report the field as
     /// optional.
     pub optional_outer: bool = false
+    /// Whether exactly one option of a union must match, as `z.xor` requires.
+    pub exclusive: bool = false
     /// What an object does with keys it does not declare.
     pub unknown_keys: UnknownKeys = UnknownKeys.Strip
     /// The JSON Schema to emit instead of the derived one, which schemas converted from JSON
@@ -96,8 +98,10 @@ pub enum Kind {
     Nil
     /// One exact value.
     Literal(Value)
-    /// Any of several schemas, tried in order.
+    /// Any of several schemas, tried in order, or exactly one of them when the type is `exclusive`.
     Union(Vec<Type>)
+    /// Every one of several schemas, whose results merge.
+    Intersection(Vec<Type>)
 }
 
 /// A named field of an object schema.
@@ -312,7 +316,16 @@ pub fn Type.json_schema(ty: Type, side: Side = .Output) -> Value {
             out.put_str("type", if name == "array" { "object" } else { name })
             out.put("const", value.clone())
         }
-        .Union(options) => out.put("anyOf", .Array([option.json_schema(side) for option in options])),
+        .Union(options) => out.put(if ty.exclusive { "oneOf" } else { "anyOf" }, .Array([option.json_schema(side) for option in options])),
+        .Intersection(sides) => {
+            let all: Vec<Value> = []
+            for part in sides {
+                let schema = part.json_schema(side)
+                // Zod flattens a side that is only an `allOf`.
+                if schema is .Object(o) && o.len() == 1 && schema.get_view("allOf") is .Some(.Array(inner)) { all.append_cloned(inner) } else { all.push(schema) }
+            }
+            out.put("allOf", .Array(all))
+        }
     }
     if !wrapped { put_metadata(mut out, ty) }
     .Object(out)
@@ -370,6 +383,8 @@ pub enum Issue.Kind {
     InvalidFormat { format: str, pattern: str }
     /// No option of a union matched. Holds each option's issues.
     InvalidUnion(Vec<Vec<Issue>>)
+    /// More than one option of an exclusive union matched.
+    AmbiguousUnion
     /// The value exceeds a maximum.
     TooBig { bound: Value, origin: str }
     /// The value is under a minimum.
@@ -384,7 +399,7 @@ pub fn Issue.code(issue: Issue) -> str {
         .InvalidType { .. } => "invalid_type",
         .InvalidValue(_) => "invalid_value",
         .InvalidFormat { .. } => "invalid_format",
-        .InvalidUnion(_) => "invalid_union",
+        .InvalidUnion(_) | .AmbiguousUnion => "invalid_union",
         .TooBig { .. } => "too_big",
         .TooSmall { .. } => "too_small",
         .UnrecognizedKeys(_) => "unrecognized_keys",
@@ -417,6 +432,11 @@ pub fn Issue.to_value(issue: Issue) -> Value {
             let errors: Vec<Value> = []
             for list in options { errors.push(.Array([nested.to_value() for nested in list])) }
             out.put("errors", .Array(errors))
+        }
+        .AmbiguousUnion => {
+            out.put_str("code", code)
+            out.put("errors", .Array([]))
+            out.put("inclusive", .Bool(false))
         }
         .TooBig { bound, origin } => put_bound_issue(mut out, code, "maximum", bound, origin),
         .TooSmall { bound, origin } => put_bound_issue(mut out, code, "minimum", bound, origin),
@@ -451,6 +471,8 @@ pub struct Validator {
     pub path: Vec<Value> = []
     /// Issues found so far.
     pub issues: Vec<Issue> = []
+    /// Why the results of an intersection could not merge, for which Zod throws.
+    pub conflict: Option<str> = .None
 }
 
 /// Validates `value` against `ty`, applying defaults and stripping unknown object keys. Returns
@@ -463,7 +485,7 @@ pub fn Validator.parse(mut v: Validator, ty: Type, value: Option<view Value>) ->
             for option in options {
                 if option.default.is_some() {
                     let nested = Validator {}
-                    return nested.parse_union(options, value)
+                    return nested.parse_union(options, ty.exclusive, value)
                 }
             }
         }
@@ -487,7 +509,8 @@ pub fn Validator.parse(mut v: Validator, ty: Type, value: Option<view Value>) ->
             v.issue(.InvalidValue([expected.clone()]), "Invalid input: expected $shown")
             return .None
         }
-        .Union(options) => return v.parse_union(options, value),
+        .Union(options) => return v.parse_union(options, ty.exclusive, value),
+        .Intersection(sides) => return v.parse_intersection(sides, value),
         _ => {}
     }
     if value is .Some(given) {
@@ -502,21 +525,35 @@ pub fn Validator.parse(mut v: Validator, ty: Type, value: Option<view Value>) ->
     v.parse_present(ty, if ty.kind is .Boolean { Value.Bool(false) } else { Value.Float(std.f64.NAN) })
 }
 
-/// Validates a value with the options of a union, as `z.union` does.
-priv fn Validator.parse_union(mut v: Validator, options: Vec<Type>, value: Option<view Value>) -> Option<Value> {
+/// Validates a value with the options of a union, as `z.union` does, or `z.xor` when `exclusive`.
+priv fn Validator.parse_union(mut v: Validator, options: Vec<Type>, exclusive: bool, value: Option<view Value>) -> Option<Value> {
     // Options validate on their own, so their issue paths are relative. A missing value reaches
     // every option, as Zod passes `undefined` to each.
     let failures: Vec<Vec<Issue>> = []
     let continuing: Vec<u64> = []
+    let matches: Vec<Option<Value>> = []
     for option in options {
         let nested = Validator {}
         let parsed = nested.parse(option, value)
-        if nested.issues.is_empty() { return parsed }
+        if nested.conflict.is_some() {
+            v.conflict = nested.conflict.clone()
+            return .None
+        }
+        if nested.issues.is_empty() {
+            if !exclusive { return parsed }
+            matches.push(parsed)
+            continue
+        }
         if !aborted(nested.issues) { continuing.push(failures.len()) }
         failures.push(nested.issues.clone())
     }
+    if matches.len() == 1 { return matches[0].clone() }
+    if !matches.is_empty() {
+        v.issue(.AmbiguousUnion, "Invalid input")
+        return .None
+    }
     // The one option that failed only checks reports its issues, as Zod does.
-    if continuing.len() == 1 {
+    if continuing.len() == 1 && !exclusive {
         for found in failures[continuing[0]] {
             let path = v.path.clone()
             path.append_cloned(found.path)
@@ -526,6 +563,79 @@ priv fn Validator.parse_union(mut v: Validator, options: Vec<Type>, value: Optio
     }
     v.issue(.InvalidUnion(failures), "Invalid input")
     .None
+}
+
+/// Validates a value with both sides of an intersection and merges the results, as
+/// `z.intersection` does.
+priv fn Validator.parse_intersection(mut v: Validator, sides: Vec<Type>, value: Option<view Value>) -> Option<Value> {
+    let before = v.issues.len()
+    let results: Vec<Value> = []
+    // The first side's refused keys, which only count when the second side refuses them too.
+    let refused: Option<Issue> = .None
+    let both: Vec<Value> = []
+    for i in 0..sides.len() {
+        let nested = Validator { path: v.path.clone() }
+        let parsed = nested.parse(sides[i], value)
+        if nested.conflict.is_some() {
+            v.conflict = nested.conflict.clone()
+            return .None
+        }
+        let keys: Vec<Value> = []
+        for found in nested.issues {
+            let .UnrecognizedKeys(names) = found.kind else {
+                v.issues.push(found.clone())
+                continue
+            }
+            keys.append_cloned(names)
+            if i == 0 && refused.is_none() { refused = .Some(found.clone()) }
+        }
+        if i == 0 { both = keys } else { both.retain { key => keys.any({ other => same(key, other) }) } }
+        if parsed is .Some(result) { results.push(result.clone()) }
+    }
+    if refused is .Some(found) && !both.is_empty() {
+        v.issues.push(Issue { kind: .UnrecognizedKeys(both.clone()), message: unrecognized(both), path: found.path.clone() })
+    }
+    if v.issues.len() > before || results.len() < sides.len() { return .None }
+    let at: Vec<Value> = []
+    let merged = merge(results[0], results[1], mut at)
+    if merged.is_none() { v.conflict = .Some("Unmergable intersection. Error path: ${incur.json.stringify(.Array(at))}") }
+    merged
+}
+
+/// Merges two results of an intersection, or returns `.None` with the path where they conflict.
+priv fn merge(a: Value, b: Value, mut at: Vec<Value>) -> Option<Value> {
+    if a is .Object(left) && b is .Object(right) {
+        let out = left.clone()
+        for entry in right.entries {
+            let value = entry.value.clone()
+            if left.get_view(entry.key) is .Some(other) {
+                at.push(Value.from_str(entry.key))
+                let .Some(merged) = merge(other.to_owned(), value, mut at) else { return .None }
+                at.truncate(at.len() - 1)
+                value = merged
+            }
+            out.put(entry.key, value)
+        }
+        return .Some(.Object(out))
+    }
+    if a is .Array(left) && b is .Array(right) && left.len() == right.len() {
+        let out: Vec<Value> = []
+        for i in 0..left.len() {
+            at.push(.Int(i.to_i64()))
+            let .Some(merged) = merge(left[i], right[i], mut at) else { return .None }
+            at.truncate(at.len() - 1)
+            out.push(merged)
+        }
+        return .Some(.Array(out))
+    }
+    if same(a, b) { .Some(a.clone()) } else { .None }
+}
+
+priv fn same(a: Value, b: Value) -> bool { incur.json.stringify(a) == incur.json.stringify(b) }
+
+/// The message for keys an object schema refuses.
+priv fn unrecognized(keys: Vec<Value>) -> str {
+    "Unrecognized key${if keys.len() > 1 { "s" } else { "" }}: ${std.text.join([incur.json.stringify(key) for key in keys], ", ")}"
 }
 
 /// Validates a value that is present in the input.
@@ -567,10 +677,7 @@ priv fn Validator.parse_present(mut v: Validator, ty: Type, value: Value) -> Opt
                     }
                 }
             }
-            if !rejected.is_empty() {
-                let keys = std.text.join([incur.json.stringify(key) for key in rejected], ", ")
-                v.issue(.UnrecognizedKeys(rejected.clone()), "Unrecognized key${if rejected.len() > 1 { "s" } else { "" }}: $keys")
-            }
+            if !rejected.is_empty() { v.issue(.UnrecognizedKeys(rejected.clone()), unrecognized(rejected)) }
             return .Some(.Object(out))
         },
         .String { bounds, format, patterns } => if value is .Str(text) {
@@ -586,8 +693,8 @@ priv fn Validator.parse_present(mut v: Validator, ty: Type, value: Value) -> Opt
             }
             return if v.issues.len() > before { .None } else { .Some(value.clone()) }
         },
-        // `parse` handles enums, literals and unions before reaching here.
-        .Enum(_) | .Literal(_) | .Union(_) => {}
+        // `parse` handles enums, literals, unions and intersections before reaching here.
+        .Enum(_) | .Literal(_) | .Union(_) | .Intersection(_) => {}
     }
     v.invalid_type(ty, received_name(value), .None)
     .None
@@ -642,8 +749,8 @@ priv fn Validator.invalid_type(mut v: Validator, ty: Type, got: str, received: O
         .Integer(_) | .Number(_) => "number",
         .Object(_) => "object",
         .Nil => "null",
-        // Enums, literals, unions and unknown values never report a type mismatch.
-        .Enum(_) | .String { .. } | .Unknown | .Literal(_) | .Union(_) => "string",
+        // Enums, literals, unions, intersections and unknown values never report a type mismatch.
+        .Enum(_) | .String { .. } | .Unknown | .Literal(_) | .Union(_) | .Intersection(_) => "string",
     }
     v.issue(.InvalidType { expected: expected.clone(), format: .None, received: received.clone() }, "Invalid input: expected $expected, received $got")
 }
