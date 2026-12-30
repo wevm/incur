@@ -1,5 +1,11 @@
 # incur
 
+## 0.13.1
+
+### Patch Changes
+
+- 741a3fb: Fixed `incur build` skipping ahead-of-time compilation on glibc Linux computers that also have musl installed.
+
 ## 0.13.0
 
 ### Minor Changes
