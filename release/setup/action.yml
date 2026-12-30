@@ -38,6 +38,15 @@ runs:
       shell: bash
       run: bash incur/release/scripts/setup-blood-linux.sh
 
+    - name: Set up Rust
+      if: inputs.language == 'rust'
+      env:
+        VERSION_FILE: ${{ inputs.version_file }}
+      shell: bash
+      run: |
+        cd "source/$(dirname "$VERSION_FILE")"
+        bash "$GITHUB_WORKSPACE/incur/release/scripts/setup-rust.sh"
+
     - name: Set up Zig
       if: inputs.language == 'zig'
       env:

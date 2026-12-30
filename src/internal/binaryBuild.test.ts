@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -893,6 +893,121 @@ describe('Zig', () => {
     await expect(
       build({ cwd: directory, entry: '.', execute: bun, name: 'frog', version: '1.0.0' }),
     ).rejects.toThrow('Bun is required')
+  })
+})
+
+describe('Rust', () => {
+  let builds: string[][]
+  let metadata: Record<string, unknown>
+  const execute: build.Execute = async (command, args) => {
+    if (command !== 'cargo') return '1.2.3\n'
+    if (args[0] === 'metadata') return JSON.stringify(metadata)
+    if (args[0] !== 'build') return
+    builds.push(args)
+    const triple = args[args.indexOf('--target') + 1]!
+    const program = args[args.indexOf('--bin') + 1]!
+    const output = join(directory, 'custom', triple, 'release')
+    await mkdir(output, { recursive: true })
+    await writeFile(join(output, program), triple)
+  }
+  const member = (name: string, manifest: string, bins: string[], options = {}) => ({
+    default_run: null,
+    id: name,
+    manifest_path: manifest,
+    name,
+    repository: 'https://github.com/wevm/frog',
+    targets: [{ kind: ['lib'], name }, ...bins.map((bin) => ({ kind: ['bin'], name: bin }))],
+    version: '1.2.3',
+    ...options,
+  })
+
+  beforeEach(async () => {
+    vi.stubEnv('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER', undefined)
+    vi.stubEnv('CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER', undefined)
+    builds = []
+    await rm(entry)
+    const manifest = join(directory, 'Cargo.toml')
+    await writeFile(manifest, '[package]\n')
+    metadata = {
+      packages: [member('frog-cli', await realpath(manifest), ['frog'])],
+      target_directory: join(directory, 'custom'),
+    }
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  test('builds with the package metadata', async () => {
+    const options = { cwd: directory, entry: '.', execute }
+    const result = await build({ ...options, host: 'linux-x64-glibc-baseline', installer: true })
+    expect(result).toMatchObject({
+      entry: join(directory, 'Cargo.toml'),
+      name: 'frog',
+      version: '1.2.3',
+    })
+    expect(result.artifacts.map(({ target }) => target)).toEqual([
+      'linux-arm64-glibc',
+      'linux-x64-glibc-baseline',
+      'linux-arm64-musl',
+      'linux-x64-musl-baseline',
+    ])
+    await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
+      "repository='wevm/frog'",
+    )
+    await expect(readFile(result.artifacts[0]!.executable, 'utf8')).resolves.toBe(
+      'aarch64-unknown-linux-musl',
+    )
+    expect(builds[0]).toEqual([
+      'build',
+      '--release',
+      '--manifest-path',
+      join(directory, 'Cargo.toml'),
+      '--target',
+      'aarch64-unknown-linux-musl',
+      '--config',
+      'target.aarch64-unknown-linux-musl.linker="rust-lld"',
+      '--package',
+      'frog-cli',
+      '--bin',
+      'frog',
+    ])
+
+    builds = []
+    vi.stubEnv('CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER', 'musl-gcc')
+    await build({
+      ...options,
+      host: 'linux-arm64-musl',
+      targets: ['linux-x64-musl-baseline'],
+    })
+    await build({ ...options, host: 'darwin-arm64', name: 'toad', targets: ['darwin-x64'] })
+    expect(builds.flat()).not.toContain('--config')
+  })
+
+  test('selects one of several programs', async () => {
+    const options = { cwd: directory, entry: 'Cargo.toml', execute, host: undefined }
+    const targets = ['linux-arm64-musl']
+    const workspace = [
+      member('frog', join(directory, 'frog', 'Cargo.toml'), ['frog', 'frog-dev'], {
+        default_run: 'frog',
+      }),
+      member('toad', join(directory, 'toad', 'Cargo.toml'), ['toad']),
+    ]
+    metadata.packages = workspace
+    metadata.workspace_default_members = ['frog', 'toad']
+    const run = (name?: string) =>
+      build({ ...options, host: 'linux-x64-musl-baseline', name, targets }).then(
+        (result) => result.name,
+      )
+    await expect(run()).resolves.toBe('frog')
+    await expect(run('toad')).resolves.toBe('toad')
+    await expect(run('newt')).rejects.toThrow(
+      'Cargo project has multiple programs. Select one with --name: frog, frog-dev, toad',
+    )
+    metadata.workspace_default_members = []
+    await expect(run()).rejects.toThrow('Cargo project has no program')
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(build({ ...options, execute: missing })).rejects.toThrow('Cargo is required')
   })
 })
 

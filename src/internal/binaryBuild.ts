@@ -9,6 +9,7 @@ import * as zlib from 'node:zlib'
 import { blood } from './binaryBlood.js'
 import * as BinaryInstaller from './binaryInstaller.js'
 import type { Language, Project } from './binaryLanguage.js'
+import { rust } from './binaryRust.js'
 import { resolve, typescript } from './binaryTypescript.js'
 import { zig } from './binaryZig.js'
 
@@ -28,7 +29,7 @@ export const targets = [
 export type Target = (typeof targets)[number]
 
 /** Languages in the order in which they may claim an entry. */
-const languages: Language[] = [typescript, blood, zig]
+const languages: Language[] = [typescript, blood, zig, rust]
 
 /** Builds compressed standalone executables, checksums, and installers for a CLI of any language. */
 export async function build(options: build.Options): Promise<build.Result> {

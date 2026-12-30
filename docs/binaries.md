@@ -83,11 +83,12 @@ pnpm exec incur build ./src/bin.ts --installer --prebuilt ./programs
 | Language | Entry                                         | Compiler |
 | -------- | --------------------------------------------- | -------- |
 | Blood    | The main function of the CLI, like `app.main` | `blood`  |
+| Rust     | The directory of `Cargo.toml`                 | `cargo`  |
 | Zig      | The directory of `build.zig`                  | `zig`    |
 
 ```sh
 incur build app.main --version 1.2.3   # Blood
-incur build .                          # Zig
+incur build .                          # Rust, Zig
 ```
 
 A directory with a TypeScript CLI is always built as TypeScript.
@@ -123,6 +124,22 @@ Ubuntu computer.
 Blood builds for CPUs with AVX2 by default. Incur sets `BLOOD_CPU=generic`, because
 the asset names promise baseline CPUs. Set `BLOOD_CPU` to override it. macOS
 executables need macOS 15 or later.
+
+### Rust
+
+Incur runs `cargo build --release`. The name, version, and repository come from
+`Cargo.toml`. If the project has several programs, select one with `--name`.
+Otherwise, Incur uses `default-run`.
+
+The default targets are those of the operating system of the build computer. Add
+them with `rustup target add`:
+
+- Linux: `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl`
+- macOS: `aarch64-apple-darwin` and `x86_64-apple-darwin`
+
+Linux executables link with `rust-lld`, which comes with Rust. To use another
+linker, set Cargo's `CARGO_TARGET_<TRIPLE>_LINKER`. A dependency that compiles C code also
+needs a C compiler for each target.
 
 ### Zig
 
@@ -469,7 +486,7 @@ jobs:
 ```
 
 `entry` defaults to the root directory of the project, and `version_file` to
-`build.zig.zon` for Zig. A Blood CLI needs both inputs.
+`Cargo.toml` for Rust and `build.zig.zon` for Zig. A Blood CLI needs both inputs.
 
 Each run reads the version from `version_file`. If the version has no release, the
 workflow builds the CLI and creates the release and its tag. Otherwise, it does

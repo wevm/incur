@@ -9,7 +9,7 @@ on:
         type: string
         default: '.'
       language:
-        description: 'Language of the CLI: blood or zig'
+        description: 'Language of the CLI: blood, rust, or zig'
         type: string
         required: true
       name:
@@ -94,7 +94,7 @@ jobs:
   macos:
     name: Build macOS programs
     needs: plan
-    if: needs.plan.outputs.release == 'true' && contains(fromJSON('["blood"]'), inputs.language)
+    if: needs.plan.outputs.release == 'true' && contains(fromJSON('["blood", "rust"]'), inputs.language)
     runs-on: macos-15
     timeout-minutes: 30
     steps:
