@@ -13,6 +13,8 @@ pub fn number_to_str(value: f64) -> str {
     if value.is_nan() { return "NaN" }
     if value.is_infinite() { return if value > 0.0 { "Infinity" } else { "-Infinity" } }
     if value == 0.0 { return "0" }
+    // Every integer below 2^53 prints as its digits.
+    if value.abs() < 9007199254740992.0 && value.floor() == value { return "${value.to_i64()}" }
     // `Show` prints the shortest digits that round-trip, as `123.45` or `1.2345e-7`.
     let shown = "${value.abs()}"
     let mark = shown.find("e") ?? shown.len()

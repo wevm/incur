@@ -68,7 +68,9 @@ priv struct Exposed {
     settings: incur.Tool
 }
 
-priv fn Exposed.is_read_only(tool: Exposed) -> bool { (tool.annotations.clone() ?? .Null).get_cloned("readOnlyHint") is .Some(.Bool(true)) }
+priv fn Exposed.is_read_only(tool: Exposed) -> bool {
+    tool.annotations is .Some(annotations) && annotations.get_view("readOnlyHint") is .Some(hint) && hint is .Bool(true)
+}
 
 /// Returns an object schema with parsed values as the defaults of their fields.
 priv fn with_defaults(ty: incur.Type, values: incur.Object) -> incur.Type {
@@ -260,8 +262,6 @@ priv struct Connection {
     request: Option<incur.http.Request> = .None
     /// Whether requests are 2026-07-28 ones, whose tool calls can elicit.
     modern: bool = false
-    /// Progress notifications to send before the response.
-    progress: Vec<incur.Value> = []
 }
 
 /// Collects what the server offers, or fails when it cannot be served.
@@ -279,47 +279,52 @@ priv fn Connection.open(cli: incur.Cli, direct: bool, defaults: Defaults) -> Con
     }
 }
 
-/// Answers a request, or returns `.None` for messages without responses.
+/// Answers a request, or returns `.None` for messages without responses. `progress` collects the
+/// notifications to send before the response.
 priv fn Connection.handle(
-    mut s: Connection,
+    s: Connection,
     cli: incur.Cli,
     message: incur.Value,
+    mut progress: Vec<incur.Value>,
     run: (mut incur.Context) -> incur.Outcome,
 ) -> Option<incur.Value> needs { std.sys.Env, std.sys.Random, incur.Fetch } {
     if incur.mcp.modern.Kind.of(message) != .Request { return .None }
     let id = message.get_cloned("id") ?? .Null
+    let none = incur.Value.empty_object()
     try {
-        let result = s.answer(cli, incur.mcp.modern.method_of(message), incur.mcp.modern.params_of(message), run)?
+        let result = s.answer(cli, incur.mcp.modern.method_of(message), message.get_view("params") ?? none, mut progress, run)?
         .Some(incur.mcp.modern.object([("result", result), ("jsonrpc", .Str("2.0")), ("id", id)]))
     } catch { reject => .Some(reject.response(id)) }
 }
 
 /// Returns the result of a request.
 priv fn Connection.answer(
-    mut s: Connection,
+    s: Connection,
     cli: incur.Cli,
     method: str,
     params: incur.Value,
+    mut progress: Vec<incur.Value>,
     run: (mut incur.Context) -> incur.Outcome,
 ) -> incur.Value needs { std.sys.Env, std.sys.Random, incur.Fetch } fails { incur.mcp.modern.Reject } {
     if s.modern {
         let known = method == "server/discover" || method == "tools/list" || method == "tools/call" || incur.mcp.features.handles(cli, method)
         if !known { fail method_not_found() }
         if incur.mcp.modern.envelope_error(params) is .Some(text) { fail incur.mcp.modern.Reject { code: -32602, message: text } }
-        let result = s.dispatch(cli, method, params, run)?
+        let result = s.dispatch(cli, method, params, mut progress, run)?
         return incur.mcp.modern.encode(method, result, s.identity(cli), s.settings.cache ?? CacheHint {})
     }
     if method == "server/discover" { fail method_not_found() }
-    s.dispatch(cli, method, params, run)?
+    s.dispatch(cli, method, params, mut progress, run)?
 }
 
 priv fn method_not_found() -> incur.mcp.modern.Reject { incur.mcp.modern.Reject { code: -32601, message: "Method not found" } }
 
 priv fn Connection.dispatch(
-    mut s: Connection,
+    s: Connection,
     cli: incur.Cli,
     method: str,
     params: incur.Value,
+    mut progress: Vec<incur.Value>,
     run: (mut incur.Context) -> incur.Outcome,
 ) -> incur.Value needs { std.sys.Env, std.sys.Random, incur.Fetch } fails { incur.mcp.modern.Reject } {
     // As the SDK, methods that may answer `input_required` reject an echoed state that is not a string.
@@ -341,7 +346,7 @@ priv fn Connection.dispatch(
         "tools/list" => incur.mcp.modern.object([("tools", s.list())]),
         "tools/call" => {
             let name = params.get_str("name") ?? ""
-            let .Some(result) = s.call(cli, name, params, run) else { fail incur.mcp.modern.Reject { code: -32602, message: "Tool $name not found" } }
+            let .Some(result) = s.call(cli, name, params, mut progress, run) else { fail incur.mcp.modern.Reject { code: -32602, message: "Tool $name not found" } }
             result
         }
         _ => {
@@ -487,36 +492,36 @@ priv fn Connection.find(s: Connection, name: str) -> Option<u64> { s.tools.find_
 
 /// Calls a listed tool. Returns `.None` for unknown tools.
 priv fn Connection.call(
-    mut s: Connection,
+    s: Connection,
     cli: incur.Cli,
     name: str,
     params: incur.Value,
+    mut progress: Vec<incur.Value>,
     run: (mut incur.Context) -> incur.Outcome,
 ) -> Option<incur.Value> needs { std.sys.Env, std.sys.Random, incur.Fetch } {
     if s.tools.is_empty() { return .None }
-    let arguments = params.get_cloned("arguments") ?? incur.Value.empty_object()
+    let none = incur.Value.empty_object()
+    let arguments = params.get_view("arguments") ?? none
     try {
         if s.direct {
             let .Some(at) = s.find(name) else { return .None }
-            let tool = s.tools[at].clone()
-            let input = validate_input(s.merged_type(tool), arguments, name)?
-            return .Some(s.call_tool(cli, tool, input, true, params, run))
+            let input = validate_input(s.merged_type(s.tools[at]), arguments, name)?
+            return .Some(s.call_tool(cli, s.tools[at], input, true, params, mut progress, run))
         }
         match name {
             "search_tools" => .Some(tool_text(incur.json.stringify(s.search(validate_input(search_input(), arguments, name)?)), false)),
             "get_tool_details" | "call_read_tool" | "call_write_tool" => {
                 let target = validate_input(name_input(), arguments, name)?.get_str("name") ?? ""
                 // The call tools also take `arguments`, a record that defaults to `{}`.
-                let given = arguments.get_cloned("arguments") ?? incur.Value.empty_object()
+                let given = arguments.get_view("arguments") ?? none
                 if name != "get_tool_details" && !given.is_object() {
                     return .Some(tool_text("${invalid_arguments(name)}arguments: Invalid input: expected record, received ${type_name(given)}", true))
                 }
                 let .Some(at) = s.find(target) else { return .Some(tool_error("Unknown tool: $target")) }
-                let tool = s.tools[at].clone()
-                if name == "get_tool_details" { return .Some(tool_text(incur.json.stringify(s.details(tool)), false)) }
-                if name == "call_read_tool" && !tool.is_read_only() { return .Some(tool_error("Tool is not read-only: $target")) }
-                if name == "call_write_tool" && tool.is_read_only() { return .Some(tool_error("Tool is read-only: $target")) }
-                .Some(s.call_tool(cli, tool, given, false, params, run))
+                if name == "get_tool_details" { return .Some(tool_text(incur.json.stringify(s.details(s.tools[at])), false)) }
+                if name == "call_read_tool" && !s.tools[at].is_read_only() { return .Some(tool_error("Tool is not read-only: $target")) }
+                if name == "call_write_tool" && s.tools[at].is_read_only() { return .Some(tool_error("Tool is read-only: $target")) }
+                .Some(s.call_tool(cli, s.tools[at], given, false, params, mut progress, run))
             }
             _ => .None,
         }
@@ -614,16 +619,17 @@ priv fn Connection.details(s: Connection, tool: Exposed) -> incur.Value {
 /// Runs a tool's command and returns its call result. `parsed` tells that the globals in `given`
 /// are already validated.
 priv fn Connection.call_tool(
-    mut s: Connection,
+    s: Connection,
     cli: incur.Cli,
     tool: Exposed,
     given: incur.Value,
     parsed: bool,
     params: incur.Value,
+    mut progress: Vec<incur.Value>,
     run: (mut incur.Context) -> incur.Outcome,
 ) -> incur.Value needs { std.sys.Env, std.sys.Random, incur.Fetch } {
     let globals = incur.Value.empty_object()
-    let input = given.clone()
+    let input: Option<incur.Value> = .None
     if s.globals is .Some(ty) && given is .Object(properties) {
         let raw = incur.Object.new()
         let rest = incur.Object.new()
@@ -633,7 +639,7 @@ priv fn Connection.call_tool(
             if is_global { raw.put(entry.key, entry.value.clone()) }
             if !is_global || is_arg { rest.put(entry.key, entry.value.clone()) }
         }
-        input = .Object(rest)
+        input = .Some(.Object(rest))
         globals = .Object(raw)
         if !parsed {
             globals = try { incur.parser.validate(ty, globals)? } catch { e => return tool_text(incur.json.stringify(e.to_value()), true) }
@@ -652,18 +658,18 @@ priv fn Connection.call_tool(
         // Only 2026-07-28 requests carry client capabilities; 2025 sessions cannot answer `input_required`.
         elicitation: if s.modern { .Some(incur.Elicitation.from_call(meta.get_cloned(incur.mcp.modern.CAPABILITIES_KEY), params)) } else { .None },
     }
-    let outcome = incur.execute(cli, tool.command, tool.middleware, .Flat(input), mut c, run)
-    let result = s.call_result(outcome, tool, meta.get_cloned("progressToken"))
+    let outcome = incur.execute(cli, tool.command, tool.middleware, .Flat(input ?? given.clone()), mut c, run)
+    let result = s.call_result(move outcome, tool, meta.get_view("progressToken"), mut progress)
     if c.elicitation is .Some(e) && e.pending is .Some(pending) { pending.clone() } else { result }
 }
 
 /// Renders a command's outcome, reporting each chunk of a stream as progress.
-priv fn Connection.call_result(mut s: Connection, outcome: incur.Outcome, tool: Exposed, token: Option<incur.Value>) -> incur.Value {
-    match outcome {
+priv fn Connection.call_result(s: Connection, move outcome: incur.Outcome, tool: Exposed, token: Option<view incur.Value>, mut progress: Vec<incur.Value>) -> incur.Value {
+    match move outcome {
         .Data { value, cta } => {
-            let data = value.clone() ?? .Null
-            let structured = if data.is_null() || tool.output.is_none() { Option<incur.Value>.None } else { Option<incur.Value>.Some(data.clone()) }
-            s.success(data, cta, structured)
+            let data = value ?? .Null
+            let text = incur.json.stringify(data)
+            s.success(move text, cta, if data.is_null() || tool.output.is_none() { .None } else { .Some(data) })
         }
         .Stream { chunks, cta } => {
             let items: Vec<incur.Value> = []
@@ -672,11 +678,11 @@ priv fn Connection.call_result(mut s: Connection, outcome: incur.Outcome, tool: 
                     .Failure(e) => return s.failure(e),
                     .Data(raw) => {
                         items.push(incur.json.normalize(raw.clone()))
-                        if token is .Some(given) { s.progress.push(progress_notification(given, items)) }
+                        if token is .Some(given) { progress.push(progress_notification(given, items)) }
                     }
                 }
             }
-            s.success(.Array(items), cta, .None)
+            s.success(incur.json.stringify(.Array(items)), cta, .None)
         }
         .Failure(e) => s.failure(e),
     }
@@ -689,16 +695,15 @@ priv fn progress_notification(token: incur.Value, items: [incur.Value]) -> incur
     incur.mcp.modern.object([("jsonrpc", .Str("2.0")), ("method", .Str("notifications/progress")), ("params", params)])
 }
 
-/// Returns a successful call result.
-priv fn Connection.success(s: Connection, data: incur.Value, cta: Option<incur.CtaBlock>, structured: Option<incur.Value>) -> incur.Value {
-    let text = incur.json.stringify(data)
+/// Returns a successful call result with the data as `text`.
+priv fn Connection.success(s: Connection, move text: str, cta: Option<incur.CtaBlock>, move structured: Option<incur.Value>) -> incur.Value {
     let out = incur.Object.new()
     if incur.FormattedCtaBlock.from_block(s.name, cta) is .Some(block) {
         out.put("_meta", incur.mcp.modern.object([("cta", block.to_value())]))
         text.push("\n\n${cta_text(block)}")
     }
-    out.put("content", text_content(text))
-    if structured is .Some(value) { out.put("structuredContent", value.clone()) }
+    out.put("content", text_content(move text))
+    if move structured is .Some(value) { out.put("structuredContent", move value) }
     .Object(out)
 }
 
@@ -730,12 +735,12 @@ priv fn cta_text(block: incur.FormattedCtaBlock) -> str {
 }
 
 /// Returns a one-item text content array.
-priv fn text_content(text: str) -> incur.Value { .Array([incur.mcp.modern.object([("type", .Str("text")), ("text", .Str(text.clone()))])]) }
+priv fn text_content(move text: str) -> incur.Value { .Array([incur.mcp.modern.object([("type", .Str("text")), ("text", .Str(move text))])]) }
 
 /// Returns a call result with text content.
 priv fn tool_text(text: str, is_error: bool) -> incur.Value {
     let out = incur.Object.new()
-    out.put("content", text_content(text))
+    out.put("content", text_content(text.clone()))
     if is_error { out.put("isError", .Bool(true)) }
     .Object(out)
 }
@@ -805,7 +810,8 @@ priv fn Connection.receive(
     if kind == .Invalid { return [] }
     let id = message.get_cloned("id") ?? .Null
     let method = incur.mcp.modern.method_of(message)
-    let params = incur.mcp.modern.params_of(message)
+    let none = incur.Value.empty_object()
+    let params = message.get_view("params") ?? none
     // The opening message picks the era: a 2026-07-28 envelope pins the connection to per-request
     // `_meta` serving (after any `server/discover` probes), anything else to the 2025 handshake.
     if era == .Opening || era == .Probe {
@@ -828,9 +834,9 @@ priv fn Connection.receive(
     if s.modern && kind == .Request && method == "initialize" && !incur.mcp.modern.valid_claim(params) {
         return [incur.mcp.modern.initialize_reject(params).response(id)]
     }
-    let response = s.handle(cli, message, run)
-    let out = std.mem.take(mut s.progress)
-    if response is .Some(value) { out.push(value.clone()) }
+    let out: Vec<incur.Value> = []
+    let .Some(response) = s.handle(cli, message, mut out, run) else { return out }
+    out.push(response)
     out
 }
 
@@ -967,7 +973,8 @@ priv fn answer_http(
     s.request = .Some(request.clone())
     let responses: Vec<incur.Value> = []
     for message in messages {
-        if s.handle(cli, message, run) is .Some(response) { responses.push(response.clone()) }
+        // JSON responses have no room for progress.
+        if s.handle(cli, message, mut [], run) is .Some(response) { responses.push(response.clone()) }
     }
     let response = incur.http.Response.json(if body.is_array() { .Array(responses) } else { responses[0].clone() })
     if session.id is .Some(id) { response.headers.set("mcp-session-id", id) }
@@ -999,7 +1006,7 @@ priv fn answer_modern(
         s.request = .Some(request.clone())
         s.modern = true
         s.check_params(body, request)?
-        let response = s.handle(cli, body, run) ?? .Null
+        let response = s.handle(cli, body, mut [], run) ?? .Null
         let unknown = (response.get_cloned("error") ?? .Null).get_cloned("code") is .Some(.Int(-32601))
         incur.http.Response.json(response, if unknown { 404 } else { 200 })
     } catch { reject => rejected(reject, id, 400).response.clone() }
