@@ -306,6 +306,16 @@ my-cli users --token-count                     # count output tokens
 my-cli users --token-limit 20 --token-offset 20  # page through long output
 ```
 
+### Release builds
+
+On Linux, build the binary you ship for musl. It links statically, so it starts about a third faster and runs on any distribution:
+
+```sh
+blood build app.main --release --lto thin --target x86_64-unknown-linux-musl -o my-cli
+```
+
+This needs musl's development files, such as Debian's `musl-dev`. Use `aarch64-unknown-linux-musl` for ARM64. On macOS, leave out `--target`.
+
 ## Examples
 
 [`examples/npm.blood`](examples/npm.blood) ports the TypeScript [npm example](https://github.com/wevm/incur/blob/main/examples/npm/cli.ts) and matches its output. [`examples/api.blood`](examples/api.blood) mounts an API over the network:

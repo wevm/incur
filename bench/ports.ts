@@ -181,10 +181,22 @@ function build(): Record<string, Port> {
     ['build-exe', '-O', 'ReleaseFast', ...modules, `-femit-bin=${zig}`],
     path.join(root, 'langs/zig'),
   )
+  // The static build the README recommends. It needs `musl-dev`.
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
   const blood = path.join(out, 'npm-blood')
   sh(
     'blood',
-    ['build', 'examples.npm.main', '--release', '-o', blood],
+    [
+      'build',
+      'examples.npm.main',
+      '--release',
+      '--lto',
+      'thin',
+      '--target',
+      `${arch}-unknown-linux-musl`,
+      '-o',
+      blood,
+    ],
     path.join(root, 'langs/blood'),
   )
 

@@ -185,6 +185,7 @@ jobs:
 
       - name: Install Blood
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-dev
           curl -fsSLo /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
           echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
           mkdir "$HOME/blood"
@@ -202,7 +203,7 @@ jobs:
 
       - name: Compare with the TypeScript reference
         run: |
-          blood build incur_tests.differential.main -o /tmp/blood-cases
+          blood build incur_tests.differential.main --target x86_64-unknown-linux-musl -o /tmp/blood-cases
           cd ../..
           node --import tsx langs/_differential/compare.ts /tmp/blood-cases
 
