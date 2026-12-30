@@ -190,6 +190,8 @@ function build(): Record<string, Port> {
       'build',
       'examples.npm.main',
       '--release',
+      '--opt',
+      's',
       '--lto',
       'thin',
       '--target',

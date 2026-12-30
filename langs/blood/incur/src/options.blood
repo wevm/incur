@@ -229,26 +229,38 @@ pub fn Cli.command(mut cli: Cli, name: str, move command: Command) {
 /// middleware. `path` names the command, such as `pr list`, or is empty for the root command.
 pub fn Cli.configure(mut cli: Cli, path: str, change: (mut Command) -> ()) fails { std.NotFound } {
     if path.is_empty() {
-        let .Some(root) = cli.options.root.clone() else { fail std.NotFound {} }
+        let taken = move cli.options.root
+        cli.options.root = .None
+        let .Some(root) = taken else { fail std.NotFound {} }
         change(mut root)
         cli.options.root = .Some(root)
         return
     }
     let end = path.find(" ") ?? path.len()
     let .Some(i) = index_of(cli.commands, path[..end]) else { fail std.NotFound {} }
-    let rest = if end < path.len() { path[end + 1..].clone() } else { "" }
-    match cli.commands[i].entry {
-        .Command(command) if rest.is_empty() => {
-            let changed = command.get()
-            change(mut changed)
-            cli.commands[i].entry = .Command(Box.new(changed))
+    let rest = if end < path.len() { path[end + 1..] } else { "" }
+    // The command leaves the list while it changes, so nothing is copied.
+    let named = cli.commands.swap_remove(i)?
+    let (entry, found) = configure_entry(move named.entry, rest, change)
+    cli.commands.push(Named { name: named.name, entry })
+    cli.commands.swap(i, cli.commands.len() - 1)
+    if !found { fail std.NotFound {} }
+}
+
+/// Changes the command at `path` below an entry, and returns the entry and whether it has one.
+priv fn configure_entry(move entry: Entry, path: str, change: (mut Command) -> ()) -> (Entry, bool) {
+    match move entry {
+        .Command(boxed) if path.is_empty() => {
+            let command = boxed.take()
+            change(mut command)
+            (.Command(Box.new(command)), true)
         }
-        .Group(group) => {
-            let child = group.get()
-            child.configure(rest, change)?
-            cli.commands[i].entry = .Group(Box.new(child))
+        .Group(boxed) => {
+            let child = boxed.take()
+            let found = (try child.configure(path, change)).is_ok()
+            (.Group(Box.new(child)), found)
         }
-        _ => fail std.NotFound {}
+        other => (other, false),
     }
 }
 
@@ -259,9 +271,12 @@ pub fn Cli.group(mut cli: Cli, move child: Cli) {
     cli.apps.append_cloned(child.apps)
     let name = child.name.clone()
     let aliases: Vec<str> = []
-    if child.root_command() is .Some(root) {
+    let taken = move child.options.root
+    child.options.root = .None
+    if taken is .Some(root) {
         aliases = child.options.aliases.clone()
         root.aliases = aliases.clone()
+        if root.description.is_none() { root.description = child.options.description.clone() }
         if child.commands.is_empty() {
             cli.command(name, root)
             return

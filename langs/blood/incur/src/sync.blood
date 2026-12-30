@@ -37,10 +37,14 @@ priv fn base_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
 /// Returns the skills metadata file of a CLI's global installs, or of its installs in a project
 /// directory.
 priv fn meta_path(name: str, project: Option<str>) -> str needs { std.sys.Env } {
-    let root = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home(), ".local/share")
-    let .Some(dir) = project else { return std.path.join(root, "incur/$name.json") }
+    let .Some(dir) = project else { return std.path.join(data_dir(), "$name.json") }
     let digest = std.enc.hex_32(std.crypto.sha256(dir))
-    std.path.join(root, "incur/projects/${digest[..16]}/$name.json")
+    std.path.join(data_dir(), "projects/${digest[..16]}/$name.json")
+}
+
+/// The directory that holds the skills metadata.
+priv fn data_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home(), ".local/share"), "incur")
 }
 
 /// Returns the string items of an array property.
@@ -519,6 +523,8 @@ priv fn package_specifier(cli: incur.Cli) -> str fails { incur.Error } {
 /// Returns the stale-skills suggestion when installed skills were generated from different
 /// commands, or `.None`.
 pub fn stale_notice(cli: incur.Cli, display_name: str, program: Option<str>) -> Option<incur.FormattedCtaBlock> needs { std.sys.Env, std.sys.Fs } {
+    // Every command checks this, so a computer without synced skills pays for one failed lookup.
+    if !exists(data_dir()) { return .None }
     let cwd = working_dir()
     // Skills installed in this project take precedence over global ones.
     let global = installed_skills(cli.name, cwd, false).is_empty()

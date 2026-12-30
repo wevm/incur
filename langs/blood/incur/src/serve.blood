@@ -71,10 +71,10 @@ priv fn check_commands(commands: [incur.Named], globals: incur.Type, prefix: str
     for named in commands {
         let path = if prefix.is_empty() { named.name.clone() } else { "$prefix ${named.name}" }
         match named.entry {
-            .Command(command) => check_options(path, command.get().options, globals)?,
+            .Command(command) => check_options(path, command.view().options, globals)?,
             .Group(group) => {
-                if group.get().options.root is .Some(root) { check_options(path, root.options, globals)? }
-                check_commands(group.get().commands, globals, path)?
+                if group.view().options.root is .Some(root) { check_options(path, root.options, globals)? }
+                check_commands(group.view().commands, globals, path)?
             }
             .Alias(_) | .Gateway(_) => {}
         }

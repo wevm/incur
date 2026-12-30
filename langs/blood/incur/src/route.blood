@@ -124,55 +124,55 @@ priv struct Resolved {
     depth: u64 = 0
 }
 
-/// Returns the entry with a name, following aliases.
-priv fn lookup(commands: [incur.Named], name: str) -> Option<incur.Entry> {
+/// Returns the position of the entry with a name, following aliases.
+priv fn lookup(commands: [incur.Named], name: str) -> Option<u64> {
     let .Some(i) = incur.index_of(commands, name) else { return .None }
-    if commands[i].entry is .Alias(target) { return lookup(commands, target) }
-    .Some(commands[i].entry.clone())
+    if commands[i].entry is .Alias(target) { lookup(commands, target) } else { .Some(i) }
+}
+
+/// Where a walk down the command tree is.
+priv struct Walk {
+    path: str = ""
+    policy: Option<incur.OutputPolicy> = .None
+    middleware: Vec<fn(mut incur.Context) -> Option<incur.Error>> = []
+    depth: u64 = 0
 }
 
 /// Walks tokens down the command tree.
-priv fn resolve(cli: incur.Cli, argv: [str]) -> Target {
-    let commands = cli.commands.clone()
-    let path = ""
-    let policy: Option<incur.OutputPolicy> = .None
-    let middleware: Vec<fn(mut incur.Context) -> Option<incur.Error>> = []
-    let root: Option<Resolved> = .None
-    let description: Option<str> = .None
-    for i in 0..argv.len() {
-        let token = argv[i].clone()
-        let .Some(entry) = lookup(commands, token) else {
-            // A token that is not a typo of a subcommand is an argument of the group's root command.
-            if root is .Some(target) && suggest(token, names(commands)).is_none() { return .Run(target.clone()) }
-            return .Unknown { token, commands, path }
+priv fn resolve(cli: incur.Cli, argv: [str]) -> Target { resolve_in(cli.commands, .None, .None, argv, Walk {}) }
+
+priv fn resolve_in(commands: [incur.Named], root: Option<incur.Command>, description: Option<str>, argv: [str], move at: Walk) -> Target {
+    let found = if at.depth < argv.len() { lookup(commands, argv[at.depth]) } else { Option<u64>.None }
+    let .Some(i) = found else {
+        // A token that is not a typo of a subcommand is an argument of the group's root command.
+        if root is .Some(command) && (at.depth == argv.len() || suggest(argv[at.depth], names(commands)).is_none()) {
+            let policy = first_policy(command.output_policy, at.policy)
+            return .Run(Resolved { action: .Command(command.clone()), commands: commands.to_vec(), middleware: at.middleware, policy, path: at.path, depth: at.depth })
         }
-        path = incur.join_path(path, token)
-        match entry {
-            .Command(command) => return .Run(Resolved {
-                action: .Command(command.get()), middleware, policy: first_policy(command.get().output_policy, policy), path, depth: i + 1,
-            }),
-            .Gateway(gateway) => return .Run(Resolved {
-                action: .Gateway(gateway.get()), middleware, policy: first_policy(gateway.get().output_policy, policy), path, depth: i + 1,
-            }),
-            .Group(boxed) => {
-                let group = boxed.get()
-                policy = first_policy(group.options.output_policy, policy)
-                middleware.append_cloned(group.middleware)
-                commands = group.commands.clone()
-                description = group.options.description.clone()
-                root = if group.options.root is .Some(command) {
-                    .Some(Resolved {
-                        action: .Command(command.clone()), commands: commands.clone(), middleware: middleware.clone(),
-                        policy: first_policy(command.output_policy, policy), path: path.clone(), depth: i + 1,
-                    })
-                } else { .None }
-            }
-            // `lookup` follows aliases.
-            .Alias(_) => {}
-        }
+        if at.depth < argv.len() { return .Unknown { token: argv[at.depth].clone(), commands: commands.to_vec(), path: at.path } }
+        if at.path.is_empty() { return .Unknown { token: "(none)", commands: commands.to_vec(), path: "" } }
+        return .Group { commands: commands.to_vec(), description: description.clone(), path: at.path }
     }
-    if root is .Some(target) { return .Run(target.clone()) }
-    if path.is_empty() { .Unknown { token: "(none)", commands, path } } else { .Group { commands, description, path } }
+    at.path = incur.join_path(at.path, argv[at.depth])
+    at.depth += 1
+    match commands[i].entry {
+        .Command(command) => {
+            let policy = first_policy(command.view().output_policy, at.policy)
+            .Run(Resolved { action: .Command(command.get()), middleware: at.middleware, policy, path: at.path, depth: at.depth })
+        }
+        .Gateway(gateway) => {
+            let policy = first_policy(gateway.view().output_policy, at.policy)
+            .Run(Resolved { action: .Gateway(gateway.get()), middleware: at.middleware, policy, path: at.path, depth: at.depth })
+        }
+        .Group(boxed) => {
+            let group = boxed.view()
+            at.policy = first_policy(group.options.output_policy, at.policy)
+            at.middleware.append_cloned(group.middleware)
+            resolve_in(group.commands, group.options.root, group.options.description, argv, at)
+        }
+        // `lookup` follows aliases.
+        .Alias(_) => resolve_in(commands, root, description, argv, at),
+    }
 }
 
 priv fn first_policy(own: Option<incur.OutputPolicy>, inherited: Option<incur.OutputPolicy>) -> Option<incur.OutputPolicy> {

@@ -311,10 +311,12 @@ my-cli users --token-limit 20 --token-offset 20  # page through long output
 On Linux, build the binary you ship for musl. It links statically, so it starts about a third faster and runs on any distribution:
 
 ```sh
-blood build app.main --release --lto thin --target x86_64-unknown-linux-musl -o my-cli
+blood build app.main --release --opt s --lto thin --target x86_64-unknown-linux-musl -o my-cli
 ```
 
-This needs musl's development files, such as Debian's `musl-dev`. Use `aarch64-unknown-linux-musl` for ARM64. On macOS, leave out `--target`.
+This needs musl's development files, such as Debian's `musl-dev`. Use `aarch64-unknown-linux-musl` for ARM64. On macOS, leave out `--target`. `--opt s` makes the binary about a quarter smaller, and the npm example runs as fast with it.
+
+The [wevm fork of Blood](https://github.com/wevm/blood) builds CLIs that print their first output about 10% sooner, exit about 20% sooner, and use a quarter to a half less memory. It places the functions in incur's `startup.order` next to each other, which the released compiler ignores. Build the fork with its `tools/build-wevm-toolchain.sh`.
 
 ## Examples
 
