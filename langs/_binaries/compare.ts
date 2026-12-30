@@ -159,6 +159,8 @@ async function main(fixture: Fixture) {
         false,
         loads(program, target.includes('musl') ? 'glibc' : 'musl'),
       )
+    if (target === 'darwin-x64')
+      equal(`thread-local data of ${target}`, true, alignsThreadData(program))
   }
 
   compareProgram(expected.output, received.output)
@@ -298,6 +300,20 @@ function platform(program: Buffer) {
 /** Returns whether a Linux program names the dynamic loader of a C library in its first page. */
 function loads(program: Buffer, library: 'glibc' | 'musl') {
   return program.subarray(0, 4096).includes(library === 'glibc' ? '/ld-linux-' : '/ld-musl-')
+}
+
+/**
+ * Returns whether each thread of a macOS program gets aligned variables. A thread's copy starts at the
+ * first section, so the second must lie a multiple of its 16-byte alignment later. An Intel Mac
+ * crashes on others, and only for some programs, since the linker's gap changes with their size.
+ */
+function alignsThreadData(program: Buffer) {
+  const addresses = ['__thread_data', '__thread_bss'].map((name) => {
+    const header = program.indexOf(`${name.padEnd(16, '\0')}__DATA`)
+    return header === -1 ? undefined : program.readBigUInt64LE(header + 32)
+  })
+  const [data, zeros] = addresses
+  return data === undefined || zeros === undefined || (zeros - data) % 16n === 0n
 }
 
 function sha256(file: string) {
