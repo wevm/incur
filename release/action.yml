@@ -208,6 +208,7 @@ runs:
         BINARY_NAME: ${{ steps.build.outputs.name }}
         BINARY_OUTPUT: 'dist/binaries'
         EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        LANGUAGE: ${{ steps.project.outputs.language }}
         SMOKE_COMMAND: ${{ inputs.smoke_command }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/smoke-linux.sh"

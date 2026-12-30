@@ -123,14 +123,13 @@ Incur installs the dependencies with `uv`, and packages them with
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone). It downloads
 pinned versions of both, so the build computer needs only `uv` 0.12 or later. If GitHub
 answers with `403 rate limit exceeded`, set `SCIENCE_AUTH_API_GITHUB_COM_BEARER` to a GitHub
-token. The release workflow does this.
+token. The release action does this.
 
 The project must have a program in `[project.scripts]`. Select one with `--name` if
 there are several. Incur uses the versions in `uv.lock` if the project has one, and
 the Python version in `.python-version`, or Python 3.13.
 
-For each target, `uv` selects the wheels
-for that platform. The build fails if a dependency with native code has no wheel
+For each target, `uv` selects the wheels for that platform. The build fails if a dependency with native code has no wheel
 for a target. Omit that target, or use a version that has one.
 
 Python executables differ from those of a compiled language:
@@ -448,8 +447,9 @@ commit, installs dependencies, and builds the executables.
 
 ### Permissions
 
-The job gives `contents: write` to all steps, also to those that run code of the project. Composite action steps share the
-job permissions. Use only trusted source and lockfiles.
+The job gives `contents: write` to all steps, also to those that run code of the
+project. Composite action steps share the job permissions. Use only trusted source and
+lockfiles.
 
 `persist-credentials: false` prevents checkout from storing credentials in the
 worktree. This setting does not restrict permissions for later steps.

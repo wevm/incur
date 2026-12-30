@@ -775,17 +775,13 @@ describe('Blood', () => {
 
     const linux = ['--target=x86_64-unknown-linux-musl', '-static', '-L/musl/usr/lib']
     const mac = ['-o', 'app', '--target=x86_64-apple-macosx15.0', '-Wl,-dead_strip']
+    await expect(clang('linux-x64-musl-baseline', ['--version'])).resolves.toBe('clang --version')
     await expect(
-      Promise.all([
-        clang('linux-x64-musl-baseline', ['--version']),
-        clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.ll']),
-        clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.c']),
-      ]),
-    ).resolves.toEqual([
-      'clang --version',
-      `clang ${linux.join(' ')} -c -o a.o -- a.ll`,
-      'cc -target x86_64-linux-musl -o a.o -static -c a.c',
-    ])
+      clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.ll']),
+    ).resolves.toBe(`clang ${linux.join(' ')} -c -o a.o -- a.ll`)
+    await expect(
+      clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.c']),
+    ).resolves.toBe('cc -target x86_64-linux-musl -o a.o -static -c a.c')
     await expect(
       clang('linux-x64-musl-baseline', [...linux, '@app.rsp', '-Xlinker', 'x', '-lm', '-o', 'app']),
     ).resolves.toBe('cc -target x86_64-linux-musl -o app -static @app.rsp -lm')
