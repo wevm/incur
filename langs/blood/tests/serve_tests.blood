@@ -236,3 +236,35 @@ priv layer Completing: std.sys.Env {
     fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { "" }
 }
+
+/// Options with one optional string.
+priv fn option(name: str, alias: str) -> incur.Type {
+    incur.Type.object([incur.Field { name: name.clone(), ty: incur.Type.string().with_optional(), alias: .Some(alias.clone()) }])
+}
+
+test "command options that collide with global options are refused" {
+    for case in [
+        ("region", "r", "Command 'cloud deploy' alias '-r' for 'region' conflicts with a global alias."),
+        ("rpcUrl", "u", "Command 'cloud deploy' option 'rpcUrl' conflicts with a global option."),
+        ("region", "g", "ok"),
+    ] {
+        let child = incur.Cli.new("cloud")
+        child.command("deploy", incur.Command { options: .Some(option(case.0, case.1)) })
+        let cli = incur.Cli.new("app", incur.Options { globals: .Some(option("rpcUrl", "r")) })
+        cli.group(child)
+        provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+            cli.serve_with(incur.cli.Invocation { argv: ["cloud", "deploy"] }, { mut c => c.ok("ok") })
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(case.2)
+        }
+    }
+}
+
+test "a root command's output policy hides its result from people" {
+    let cli = incur.Cli.new("app", incur.Options { root: .Some(incur.Command { output_policy: .Some(.AgentOnly) }) })
+    for case in [(true, ""), (false, "ok\n")] {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+            cli.clone().serve_with(incur.cli.Invocation { argv: [], tty: case.0 }, { mut c => c.ok("ok") })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}

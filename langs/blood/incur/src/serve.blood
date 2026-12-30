@@ -66,6 +66,33 @@ priv fn check_globals(cli: incur.Cli) fails { incur.Error } {
     }
 }
 
+/// Refuses command options that collide with global options.
+priv fn check_commands(commands: [incur.Named], globals: incur.Type, prefix: str) fails { incur.Error } {
+    for named in commands {
+        let path = if prefix.is_empty() { named.name.clone() } else { "$prefix ${named.name}" }
+        match named.entry {
+            .Command(command) => check_options(path, command.get().options, globals)?,
+            .Group(group) => {
+                if group.get().options.root is .Some(root) { check_options(path, root.options, globals)? }
+                check_commands(group.get().commands, globals, path)?
+            }
+            .Alias(_) | .Gateway(_) => {}
+        }
+    }
+}
+
+priv fn check_options(path: str, options: Option<incur.Type>, globals: incur.Type) fails { incur.Error } {
+    let .Some(ty) = options else { return }
+    for f in ty.fields() {
+        if globals.field(f.name).is_some() { fail incur.Error.new("Command '$path' option '${f.name}' conflicts with a global option. Choose a different name.") }
+    }
+    for f in ty.fields() {
+        if f.alias is .Some(short) && globals.fields().any({ global => global.alias == .Some(short.clone()) }) {
+            fail incur.Error.new("Command '$path' alias '-$short' for '${f.name}' conflicts with a global alias. Choose a different alias.")
+        }
+    }
+}
+
 /// The name of the flag that selects a config file.
 priv fn config_flag(cli: incur.Cli) -> Option<str> { if cli.options.config is .Some(config) { config.flag.clone() } else { .None } }
 
@@ -94,6 +121,7 @@ priv fn serve_checked(mut r: Runner, argv: [str], run: (mut incur.Context) -> in
     let manifest = r.flags.llms || r.flags.llms_full
     let everything = r.flags.mcp || (manifest && tokens.is_empty()) || (!tokens.is_empty() && (first == r.cli.name || find_builtin(r.cli, first).is_some()))
     r.cli.load(if everything { .None } else { .Some(first) })?
+    if r.cli.options.globals is .Some(ty) { check_commands(r.cli.commands, ty, "")? }
 
     if r.flags.update_check {
         if r.cli.options.update is .Some(update) { incur.update.refresh(r.cli.name, update, r.cli.options.version, r.program) }
@@ -157,7 +185,7 @@ priv fn root_target(cli: incur.Cli, bare: bool) -> Option<Resolved> {
         let gateway = incur.Gateway { fetch: source.clone(), description: cli.options.description.clone() }
         return .Some(Resolved { action: .Gateway(gateway), path: cli.name.clone() })
     }
-    if command is .Some(root) { .Some(Resolved { action: .Command(root.clone()), path: cli.name.clone() }) } else { .None }
+    if command is .Some(root) { .Some(Resolved { action: .Command(root.clone()), policy: root.output_policy, path: cli.name.clone() }) } else { .None }
 }
 
 /// Whether a command has a required positional argument.

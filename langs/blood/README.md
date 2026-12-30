@@ -320,7 +320,7 @@ blood run examples.api.main -- call incur/latest --filter-output version
 - Middleware runs before a command only; it cannot run code after one.
 - Integers in data keep their exact value; TypeScript rounds integers beyond 2^53.
 - Text is UTF-8, so an unpaired surrogate in JSON input becomes U+FFFD.
-- A global option that conflicts with a built-in flag is reported when the CLI is served.
+- A global option that conflicts with a built-in flag or a command option is reported when the CLI is served.
 - A config file that cannot be read for a reason other than not existing reports a fixed message.
 - When the sides of an `allOf` fill in different defaults, the validation error omits its empty `fieldErrors`.
 - Windows is untested, and launching `.cmd` package managers does not work there.
