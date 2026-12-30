@@ -170,6 +170,32 @@ test "an OpenAPI body is checked against its nested compositions" {
     }
 }
 
+test "an OpenAPI body is checked against exclusive bounds" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.1.0\",\"paths\":{\"/pets\":{\"post\":{\"operationId\":\"createPet\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"size\":{\"type\":\"object\",\"properties\":{\"kg\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"cm\":{\"type\":\"integer\",\"maximum\":9,\"exclusiveMaximum\":true}}}}}}}},\"responses\":{}}}}}")) })
+    let server = incur.Server.new(cli)
+    let cases: Vec<(str, str)> = [
+        ("{\"kg\":0.1,\"cm\":8}", ""),
+        ("{\"kg\":0}", "Too small: expected number to be >0"),
+        ("{\"cm\":9}", "Too big: expected number to be <9"),
+    ]
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for c in cases {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let r = server.handle(incur.http.Request { method: "POST", url: "http://localhost/api/createPet", headers, body: .Some("{\"size\":${c.0}}") }, { _ => incur.Outcome.none() })
+            assert r.status == (if c.1.is_empty() { 200 } else { 400 })
+            assert r.body.contains(c.1)
+        }
+    }
+}
+
+test "an empty command is an error" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let result = try incur.pm.exec([])
+        assert result is .Err(e) && e.message == "No command to run"
+    }
+}
+
 test "an OpenAPI body is checked against additionalProperties" {
     let cli = incur.Cli.new("app")
     cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"post\":{\"operationId\":\"createPet\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"additionalProperties\":false},\"tags\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"number\"}}}}}}},\"responses\":{}}}}}")) })

@@ -51,6 +51,7 @@ pub fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
 ///
 /// On Windows, only `.exe` and `.com` files start. The `.cmd` scripts of npm and pnpm do not.
 pub fn exec(argv: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { incur.Error } {
+    if argv.is_empty() { fail incur.Error.new("No command to run") }
     let name = argv[0].clone()
     // Resolved here because the process layer searches the PATH of the real environment.
     let .Some(path) = std.sys.which(name, .BinaryOnly) else { fail incur.Error.new("spawn $name ENOENT") }

@@ -72,9 +72,18 @@ pub struct StringFormat {
     pub message: str
 }
 
-/// Inclusive bounds: values for numbers, UTF-16 length for strings, item count for arrays.
+/// Bounds: values for numbers, UTF-16 length for strings, item count for arrays.
 @derive(Copy)
-pub struct Bounds { pub min: Option<f64> = .None, pub max: Option<f64> = .None }
+pub struct Bounds {
+    /// The least value allowed.
+    pub min: Option<f64> = .None
+    /// The greatest value allowed.
+    pub max: Option<f64> = .None
+    /// The value a number must exceed.
+    pub above: Option<f64> = .None
+    /// The value a number must stay under.
+    pub below: Option<f64> = .None
+}
 
 /// The shape of a schema node.
 pub enum Kind {
@@ -269,13 +278,11 @@ pub fn Type.json_schema(ty: Type, side: Side = .Output) -> Value {
         }
         .Integer(bounds) => {
             out.put_str("type", "integer")
-            out.put("minimum", .Float(bounds.min ?? -incur.js.MAX_SAFE_INTEGER))
-            out.put("maximum", .Float(bounds.max ?? incur.js.MAX_SAFE_INTEGER))
+            put_number_bounds(mut out, safe_bounds(bounds))
         }
         .Number(bounds) => {
             out.put_str("type", "number")
-            put_bound(mut out, "minimum", bounds.min)
-            put_bound(mut out, "maximum", bounds.max)
+            put_number_bounds(mut out, bounds)
         }
         .Object(fields) => {
             out.put_str("type", "object")
@@ -346,6 +353,25 @@ priv fn put_metadata(mut out: Object, ty: Type) {
     out.put_str_if_some("x-mcp-header", ty.header)
 }
 
+/// Fills missing integer bounds with JavaScript's safe range.
+priv fn safe_bounds(bounds: Bounds) -> Bounds {
+    Bounds { min: .Some(bounds.min ?? -incur.js.MAX_SAFE_INTEGER), max: .Some(bounds.max ?? incur.js.MAX_SAFE_INTEGER), ..bounds }
+}
+
+/// Writes the tighter bound on each side, as Zod does. An exclusive bound wins a tie.
+priv fn put_number_bounds(mut out: Object, bounds: Bounds) {
+    if bounds.above is .Some(above) && above >= (bounds.min ?? above) {
+        out.put("exclusiveMinimum", .Float(above))
+    } else {
+        put_bound(mut out, "minimum", bounds.min)
+    }
+    if bounds.below is .Some(below) && below <= (bounds.max ?? below) {
+        out.put("exclusiveMaximum", .Float(below))
+    } else {
+        put_bound(mut out, "maximum", bounds.max)
+    }
+}
+
 priv fn put_bound(mut out: Object, key: str, bound: Option<f64>) {
     if bound is .Some(value) { out.put(key, .Float(value)) }
 }
@@ -386,9 +412,9 @@ pub enum Issue.Kind {
     /// More than one option of an exclusive union matched.
     AmbiguousUnion
     /// The value exceeds a maximum.
-    TooBig { bound: Value, origin: str }
+    TooBig { bound: Value, origin: str, inclusive: bool }
     /// The value is under a minimum.
-    TooSmall { bound: Value, origin: str }
+    TooSmall { bound: Value, origin: str, inclusive: bool }
     /// An object holds keys its schema refuses.
     UnrecognizedKeys(Vec<Value>)
 }
@@ -438,8 +464,8 @@ pub fn Issue.to_value(issue: Issue) -> Value {
             out.put("errors", .Array([]))
             out.put("inclusive", .Bool(false))
         }
-        .TooBig { bound, origin } => put_bound_issue(mut out, code, "maximum", bound, origin),
-        .TooSmall { bound, origin } => put_bound_issue(mut out, code, "minimum", bound, origin),
+        .TooBig { bound, origin, inclusive } => put_bound_issue(mut out, code, "maximum", bound, origin, inclusive),
+        .TooSmall { bound, origin, inclusive } => put_bound_issue(mut out, code, "minimum", bound, origin, inclusive),
         .UnrecognizedKeys(keys) => {
             out.put_str("code", code)
             out.put("keys", .Array(keys.clone()))
@@ -450,7 +476,7 @@ pub fn Issue.to_value(issue: Issue) -> Value {
     .Object(out)
 }
 
-priv fn put_bound_issue(mut out: Object, code: str, key: str, bound: Value, origin: str) {
+priv fn put_bound_issue(mut out: Object, code: str, key: str, bound: Value, origin: str, inclusive: bool) {
     // Zod's safe-integer check reports its issue with a note and a different key order.
     if origin == "int" {
         out.put_str("code", code)
@@ -462,7 +488,7 @@ priv fn put_bound_issue(mut out: Object, code: str, key: str, bound: Value, orig
         out.put_str("code", code)
         out.put(key, bound.clone())
     }
-    out.put("inclusive", .Bool(true))
+    out.put("inclusive", .Bool(inclusive))
 }
 
 /// Validation state: the current path and the issues found.
@@ -723,14 +749,9 @@ priv fn Validator.parse_number(mut v: Validator, ty: Type, bounds: Bounds, value
             v.issue(.InvalidType { expected: "int", format: .Some("safeint"), received: .None }, "Invalid input: expected int, received number")
             return .None
         }
-        let min = bounds.min ?? -incur.js.MAX_SAFE_INTEGER
-        let max = bounds.max ?? incur.js.MAX_SAFE_INTEGER
-        let unsafe_low = min == -incur.js.MAX_SAFE_INTEGER && compare(value, min) == .Less
-        let unsafe_high = max == incur.js.MAX_SAFE_INTEGER && compare(value, max) == .Greater
-        v.check_bounds(value, Bounds { min: .Some(min), max: .Some(max) }, if unsafe_low || unsafe_high { "int" } else { "number" })
-    } else {
-        v.check_bounds(value, bounds, "number")
+        v.check_bounds(value, safe_bounds(Bounds {}), "int")
     }
+    v.check_bounds(value, bounds, "number")
     if v.issues.len() > before { return .None }
     if ty.int_range is .Some(range) { v.check_range(value, range) }
     // Integers coerced from argv and the environment are floats until here.
@@ -769,6 +790,8 @@ priv fn Validator.invalid_type(mut v: Validator, ty: Type, got: str, received: O
 priv fn Validator.check_bounds(mut v: Validator, value: Value, bounds: Bounds, origin: str) {
     if bounds.min is .Some(min) && compare(value, min) == .Less { v.too_small(.Float(min), origin) }
     if bounds.max is .Some(max) && compare(value, max) == .Greater { v.too_big(.Float(max), origin) }
+    if bounds.above is .Some(above) && compare(value, above) != .Greater { v.too_small(.Float(above), "number", false) }
+    if bounds.below is .Some(below) && compare(value, below) != .Less { v.too_big(.Float(below), "number", false) }
 }
 
 /// Reports a number that is not an integer or does not fit the integer type storing it.
@@ -783,14 +806,14 @@ priv fn Validator.check_range(mut v: Validator, value: Value, range: IntRange) {
     if int > range.max { v.too_big(.Int(range.max), "number") }
 }
 
-priv fn Validator.too_small(mut v: Validator, move bound: Value, origin: str) {
-    let message = "Too small: expected $origin to ${verb(origin)} >=${incur.json.to_text(bound)}${unit(origin)}"
-    v.issue(.TooSmall { bound, origin: origin.clone() }, message)
+priv fn Validator.too_small(mut v: Validator, move bound: Value, origin: str, inclusive: bool = true) {
+    let message = "Too small: expected $origin to ${verb(origin)} ${if inclusive { ">=" } else { ">" }}${incur.json.to_text(bound)}${unit(origin)}"
+    v.issue(.TooSmall { bound, origin: origin.clone(), inclusive }, message)
 }
 
-priv fn Validator.too_big(mut v: Validator, move bound: Value, origin: str) {
-    let message = "Too big: expected $origin to ${verb(origin)} <=${incur.json.to_text(bound)}${unit(origin)}"
-    v.issue(.TooBig { bound, origin: origin.clone() }, message)
+priv fn Validator.too_big(mut v: Validator, move bound: Value, origin: str, inclusive: bool = true) {
+    let message = "Too big: expected $origin to ${verb(origin)} ${if inclusive { "<=" } else { "<" }}${incur.json.to_text(bound)}${unit(origin)}"
+    v.issue(.TooBig { bound, origin: origin.clone(), inclusive }, message)
 }
 
 /// The unit Zod's bound messages name for an origin.
