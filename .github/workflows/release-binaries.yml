@@ -184,6 +184,8 @@ jobs:
           BINARY_OUTPUT: ${{ github.workspace }}/binaries
           PREBUILT: ${{ needs.macos.result == 'success' && format('{0}/programs', github.workspace) || '' }}
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          # The Python build asks GitHub for its interpreter. Runners share the limit without a token.
+          SCIENCE_AUTH_API_GITHUB_COM_BEARER: ${{ inputs.language == 'python' && github.token || '' }}
           VERSION: ${{ needs.plan.outputs.version }}
           VERSION_FILE: ${{ needs.plan.outputs.version_file }}
         run: bash ../incur/release/scripts/build-programs.sh

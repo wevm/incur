@@ -281,6 +281,9 @@ jobs:
         run: bash release/scripts/setup-zig.sh langs/_binaries/zig/build.zig.zon
 
       - name: Compare with the TypeScript reference
+        env:
+          # The Python build asks GitHub for its interpreter. Runners share the limit without a token.
+          SCIENCE_AUTH_API_GITHUB_COM_BEARER: ${{ matrix.language == 'python' && github.token || '' }}
         run: >-
           node --import tsx langs/_binaries/compare.ts ${{ matrix.language }}
           ${{ runner.os == 'Linux' && '--alpine' || '' }}

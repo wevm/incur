@@ -132,7 +132,9 @@ Each executable contains a Python interpreter, the CLI, and its dependencies.
 Incur installs the dependencies with `uv`, and packages them with
 [pex](https://docs.pex-tool.org/scie.html) and an interpreter from
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone). It downloads
-pinned versions of both, so the build computer needs only `uv` 0.12 or later.
+pinned versions of both, so the build computer needs only `uv` 0.12 or later. If GitHub
+answers with `403 rate limit exceeded`, set `SCIENCE_AUTH_API_GITHUB_COM_BEARER` to a GitHub
+token. The release workflow does this.
 
 The project must have a program in `[project.scripts]`. Select one with `--name` if
 there are several. Incur uses the versions in `uv.lock` if the project has one, and
