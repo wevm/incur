@@ -816,6 +816,86 @@ describe('Blood', () => {
   })
 })
 
+describe('Zig', () => {
+  let installed: string
+
+  const execute: build.Execute = async (command, args) => {
+    if (command !== 'zig') return '1.2.3\n'
+    if (args[0] !== 'build') return
+    const bin = join(args[args.indexOf('--prefix') + 1]!, 'bin')
+    await mkdir(bin, { recursive: true })
+    await writeFile(join(bin, installed), args.slice(0, 3).join(' '))
+  }
+
+  beforeEach(async () => {
+    installed = 'frog'
+    await rm(entry)
+    await writeFile(
+      join(directory, 'build.zig'),
+      'pub fn build(_: *@import("std").Build) void {}\n',
+    )
+    await writeFile(
+      join(directory, 'build.zig.zon'),
+      '.{\n    .name = .frog,\n    .version = "1.2.3",\n    .minimum_zig_version = "0.17.1",\n}\n',
+    )
+  })
+
+  test('builds every target on any computer', async () => {
+    for (const cli of ['.', 'build.zig']) {
+      const result = await build({
+        cwd: directory,
+        entry: cli,
+        execute,
+        host: 'linux-x64-glibc-baseline',
+      })
+      expect(result).toMatchObject({
+        entry: join(directory, 'build.zig'),
+        name: 'frog',
+        output: join(directory, 'dist', 'binaries'),
+        version: '1.2.3',
+      })
+      const contents = await Promise.all(
+        result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
+      )
+      expect(contents).toEqual(
+        [
+          'aarch64-macos',
+          'x86_64-macos',
+          'aarch64-linux-musl',
+          'x86_64-linux-musl',
+          'aarch64-linux-musl',
+          'x86_64-linux-musl',
+        ].map((target) => `build --release=safe -Dtarget=${target}`),
+      )
+    }
+  })
+
+  test('reports a missing program, manifest, and compiler', async () => {
+    const options = { cwd: directory, entry: '.', execute, host: undefined }
+    installed = 'toad'
+    await expect(build(options)).rejects.toThrow(
+      'build.zig does not install a program named frog. Pass --name with one of: toad.',
+    )
+    await expect(build({ ...options, name: 'toad' })).resolves.toMatchObject({ name: 'toad' })
+    await rm(join(directory, 'build.zig.zon'))
+    await expect(build({ ...options, name: 'toad' })).rejects.toThrow(
+      'Could not resolve a CLI version. Add build.zig.zon `version` or pass --version.',
+    )
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(
+      build({ ...options, execute: missing, name: 'toad', version: '1.0.0' }),
+    ).rejects.toThrow('Zig is required')
+  })
+
+  test('leaves a directory with a TypeScript CLI to TypeScript', async () => {
+    await writeFile(entry, 'console.log(1)\n')
+    const bun = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(
+      build({ cwd: directory, entry: '.', execute: bun, name: 'frog', version: '1.0.0' }),
+    ).rejects.toThrow('Bun is required')
+  })
+})
+
 function nativeTarget(): Target | undefined {
   if (process.platform === 'darwin') return process.arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64'
   if (process.platform === 'win32')

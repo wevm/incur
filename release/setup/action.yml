@@ -5,6 +5,9 @@ inputs:
   language:
     description: 'Language of the CLI'
     required: true
+  version_file:
+    description: 'File in the project that declares the version'
+    required: true
 
 runs:
   using: 'composite'
@@ -34,3 +37,10 @@ runs:
       if: inputs.language == 'blood' && runner.os == 'Linux'
       shell: bash
       run: bash incur/release/scripts/setup-blood-linux.sh
+
+    - name: Set up Zig
+      if: inputs.language == 'zig'
+      env:
+        VERSION_FILE: ${{ inputs.version_file }}
+      shell: bash
+      run: bash incur/release/scripts/setup-zig.sh "source/$VERSION_FILE"

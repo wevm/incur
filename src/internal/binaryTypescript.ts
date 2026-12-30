@@ -24,7 +24,8 @@ export const typescript: Language = {
   async detect(options) {
     const entry = path.resolve(options.cwd, options.entry)
     const stat = await fsPromises.stat(entry).catch(() => undefined)
-    if (stat?.isFile()) return resolve(options)
+    // `build.zig` and TOML manifests name projects of other languages.
+    if (stat?.isFile()) return /\.(toml|zig)$/.test(entry) ? undefined : resolve(options)
     if (!stat?.isDirectory()) return undefined
     // A directory without a package binary or `cli.ts` can hold a project of another language.
     const cli = await fsPromises.stat(path.join(entry, 'cli.ts')).catch(() => undefined)

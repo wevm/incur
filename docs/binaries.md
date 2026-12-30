@@ -83,10 +83,14 @@ pnpm exec incur build ./src/bin.ts --installer --prebuilt ./programs
 | Language | Entry                                         | Compiler |
 | -------- | --------------------------------------------- | -------- |
 | Blood    | The main function of the CLI, like `app.main` | `blood`  |
+| Zig      | The directory of `build.zig`                  | `zig`    |
 
 ```sh
-incur build app.main --version 1.2.3
+incur build app.main --version 1.2.3   # Blood
+incur build .                          # Zig
 ```
+
+A directory with a TypeScript CLI is always built as TypeScript.
 
 The default output directory is `dist/binaries` in the project. These languages
 do not have Windows executables yet. Each Linux executable is static, so the
@@ -119,6 +123,15 @@ Ubuntu computer.
 Blood builds for CPUs with AVX2 by default. Incur sets `BLOOD_CPU=generic`, because
 the asset names promise baseline CPUs. Set `BLOOD_CPU` to override it. macOS
 executables need macOS 15 or later.
+
+### Zig
+
+Incur runs `zig build --release=safe` with `-Dtarget`, so `build.zig` must use
+`standardTargetOptions` and `standardOptimizeOption`. It must install a program
+with the name of the CLI. The name and the version come from `build.zig.zon`.
+Set `.strip = true` in `build.zig` to leave out debug information.
+
+Zig builds every target on any computer.
 
 ## Ahead-of-time compilation
 
@@ -454,6 +467,9 @@ jobs:
       language: blood
       version_file: src/version.blood
 ```
+
+`entry` defaults to the root directory of the project, and `version_file` to
+`build.zig.zon` for Zig. A Blood CLI needs both inputs.
 
 Each run reads the version from `version_file`. If the version has no release, the
 workflow builds the CLI and creates the release and its tag. Otherwise, it does

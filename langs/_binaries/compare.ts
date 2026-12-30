@@ -64,6 +64,7 @@ const fixtures: Record<string, Fixture> = {
     missing: './missing.ts',
     packages: ['libstdc++', 'libgcc'],
   },
+  zig: { entry: '.', missing: './missing' },
 }
 
 const cases = [
@@ -187,7 +188,7 @@ async function main(fixture: Fixture) {
     ])
     const message = String((JSON.parse(stdout) as { message?: string }).message)
       .replaceAll(path.resolve(cwd, entry), '<entry>')
-      .replaceAll(entry, '<entry>')
+      .replace(`: ${entry}`, ': <entry>')
       // Each language supports its own targets.
       .replace(/(?<=Supported targets: ).*/, '<targets>')
       // The reason and the alternative belong to the language.

@@ -9,7 +9,7 @@ on:
         type: string
         default: '.'
       language:
-        description: 'Language of the CLI: blood'
+        description: 'Language of the CLI: blood or zig'
         type: string
         required: true
       name:
@@ -117,6 +117,7 @@ jobs:
         uses: ./incur/release/setup
         with:
           language: ${{ inputs.language }}
+          version_file: ${{ needs.plan.outputs.version_file }}
 
       - name: Build
         env:
@@ -167,6 +168,7 @@ jobs:
         uses: ./incur/release/setup
         with:
           language: ${{ inputs.language }}
+          version_file: ${{ needs.plan.outputs.version_file }}
 
       - name: Download macOS programs
         if: needs.macos.result == 'success'
