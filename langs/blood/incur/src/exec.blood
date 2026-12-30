@@ -18,12 +18,12 @@ pub fn execute(cli: Cli, command: Command, middleware: [fn(mut Context) -> Optio
     try {
         run_middleware(cli, middleware, mut c)?
         for step in command.middleware { stop_on_error(step(mut c))? }
-        let parsed = parse_input(command, input)?
-        c.args = parsed.args.clone()
-        c.options = parsed.options.clone()
+        let incur.parser.Parsed { args, options } = parse_input(command, input)?
+        c.args = move args
+        c.options = move options
         c.env = incur.parser.parse_env(command.env)?
         let outcome = call_handler(command, mut c, run)
-        finish_stream(outcome, c)
+        finish_stream(move outcome, c)
     } catch { e => .Failure(e) }
 }
 
@@ -62,8 +62,8 @@ priv fn call_handler(command: Command, mut c: Context, run: (mut Context) -> Out
 
 /// Turns the result of a command that called `emit` into a stream led by the chunks that no live
 /// stream wrote.
-priv fn finish_stream(outcome: Outcome, c: Context) -> Outcome {
-    if !c.streaming { return outcome.clone() }
+priv fn finish_stream(move outcome: Outcome, c: Context) -> Outcome {
+    if !c.streaming { return outcome }
     let chunks = c.emitted.clone()
     let cta: Option<CtaBlock> = .None
     match outcome {

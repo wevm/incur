@@ -200,7 +200,7 @@ priv fn HttpCall.execute(
         globals,
         request: .Some(call.request.to_owned()),
     }
-    match execute(call.cli.to_owned(), command, middleware, .Split { tokens: tokens.clone(), options }, mut c, run) {
+    match execute(call.cli, command, middleware, .Split { tokens: tokens.clone(), options }, mut c, run) {
         .Data { value, cta } => call.envelope(true, value, path, cta, 200),
         .Failure(e) => call.envelope(false, .Some(e.to_value()), path, e.cta, if e.code == "VALIDATION_ERROR" { 400 } else { 500 }),
         .Stream { chunks, cta } => incur.http.Response.text(call.ndjson(chunks, path, cta), 200, .Some("application/x-ndjson")),

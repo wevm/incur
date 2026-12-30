@@ -73,9 +73,13 @@ priv fn break_line(step: str, indent: str, mut out: str) {
 /// Appends a JSON string literal with `JSON.stringify` escaping.
 pub fn quote(text: str, mut out: str) {
     out.push("\"")
-    for c in text.chars() {
-        let scalar: u32 = c
-        match scalar {
+    let at: u64 = 0
+    while true {
+        let stop = text.skip_bytes(at, { b => b >= 0x20 && b != '"' && b != '\\' })
+        if stop > at { out.push(text[at..stop]) }
+        if stop >= text.len() { break }
+        let b = text.byte(stop)
+        match b {
             '"' => out.push("\\\""),
             '\\' => out.push("\\\\"),
             0x08 => out.push("\\b"),
@@ -83,13 +87,13 @@ pub fn quote(text: str, mut out: str) {
             '\n' => out.push("\\n"),
             '\r' => out.push("\\r"),
             '\t' => out.push("\\t"),
-            low if low < 0x20 => {
+            low => {
                 out.push("\\u00")
                 out.push(if low < 0x10 { "0" } else { "1" })
-                out.push(hex(low % 16))
+                out.push(hex(low.to_u32() % 16))
             }
-            _ => out.push_char(c),
         }
+        at = stop + 1
     }
     out.push("\"")
 }
@@ -128,12 +132,21 @@ pub fn normalize(move value: incur.Value) -> incur.Value {
 }
 
 priv fn order_keys(move object: incur.Object) -> incur.Object {
+    let indexed = false
+    for i in 0..object.entries.len() {
+        if incur.js.array_index(object.entries[i].key).is_some() { indexed = true }
+        if object.entries[i].value is .Array(_) | .Object(_) {
+            let inner = std.mem.replace(mut object.entries[i].value, .Null)
+            object.entries[i].value = normalize(move inner)
+        }
+    }
+    if !indexed { return object }
     let indices: Vec<incur.Property> = []
     let rest: Vec<incur.Property> = []
     let incur.Object { entries } = move object
     for entry in move entries {
         let incur.Property { key, value } = move entry
-        let next = incur.Property { key: move key, value: normalize(move value) }
+        let next = incur.Property { key: move key, value: move value }
         if incur.js.array_index(next.key).is_some() { indices.push(next) } else { rest.push(next) }
     }
     if indices.is_empty() { return incur.Object { entries: rest } }
@@ -145,7 +158,8 @@ priv fn order_keys(move object: incur.Object) -> incur.Object {
 /// Parses JSON text as `JSON.parse` does, with object keys in JavaScript order. Unpaired
 /// surrogates, which a Blood `str` cannot hold, become U+FFFD.
 pub fn parse(source: str) -> incur.Value fails { SyntaxError } {
-    let p = Parser { units: std.utf16.utf8_to_utf16(source) }
+    let bytes: [u8] = source
+    let p = Parser { bytes: bytes.to_vec() }
     let value = p.value()?
     p.whitespace()
     if !p.at_end() {
@@ -155,20 +169,20 @@ pub fn parse(source: str) -> incur.Value fails { SyntaxError } {
     normalize(move value)
 }
 
-/// A JSON parser over UTF-16 code units that reports failures the way V8 does.
-priv struct Parser { units: Vec<u16>, pos: u64 = 0 }
+/// A JSON parser over UTF-8 that reports failures the way V8 does, in UTF-16 positions.
+priv struct Parser { bytes: Vec<u8>, pos: u64 = 0 }
 
-/// The code unit at the cursor, or 0 at the end.
-priv fn Parser.peek(p: Parser) -> u16 { if p.pos < p.units.len() { p.units[p.pos] } else { 0 } }
+/// The byte at the cursor, or 0 at the end.
+priv fn Parser.peek(p: Parser) -> u8 { if p.pos < p.bytes.len() { p.bytes[p.pos] } else { 0 } }
 
-priv fn Parser.at_end(p: Parser) -> bool { p.pos >= p.units.len() }
+priv fn Parser.at_end(p: Parser) -> bool { p.pos >= p.bytes.len() }
 
 priv fn Parser.digit(p: Parser) -> bool { p.peek() >= '0' && p.peek() <= '9' }
 
 priv fn Parser.digits(mut p: Parser) { while p.digit() { p.pos += 1 } }
 
 /// Advances past `unit` when it is next.
-priv fn Parser.take(mut p: Parser, unit: u16) -> bool {
+priv fn Parser.take(mut p: Parser, unit: u8) -> bool {
     if p.at_end() || p.peek() != unit { return false }
     p.pos += 1
     true
@@ -178,29 +192,39 @@ priv fn Parser.whitespace(mut p: Parser) {
     while !p.at_end() && (p.peek() == ' ' || p.peek() == '\t' || p.peek() == '\n' || p.peek() == '\r') { p.pos += 1 }
 }
 
+/// The text as UTF-16, with the cursor's position in it.
+priv fn Parser.utf16(p: Parser) -> (Vec<u16>, u64) {
+    let before = std.utf16.utf8_to_utf16(std.text.from_utf8_lossy(p.bytes[..p.pos]))
+    let pos = before.len()
+    before.append_cloned(std.utf16.utf8_to_utf16(std.text.from_utf8_lossy(p.bytes[p.pos..])))
+    (before, pos)
+}
+
 /// A failure located at the cursor.
 priv fn Parser.located(p: Parser, text: str) -> SyntaxError {
+    let (units, pos) = p.utf16()
     let line: u64 = 1
     let start: u64 = 0
-    for i in 0..p.pos {
-        if p.units[i] == '\n' {
+    for i in 0..pos {
+        if units[i] == '\n' {
             line += 1
             start = i + 1
         }
     }
-    SyntaxError { message: "$text at position ${p.pos} (line $line column ${p.pos - start + 1})" }
+    SyntaxError { message: "$text at position $pos (line $line column ${pos - start + 1})" }
 }
 
-/// A failure for an unexpected code unit at the cursor.
+/// A failure for an unexpected character at the cursor.
 priv fn Parser.unexpected(p: Parser) -> SyntaxError {
-    let len = p.units.len()
-    if p.pos >= len { return SyntaxError { message: "Unexpected end of JSON input" } }
-    let token = incur.js.slice_utf16(p.units, p.pos, p.pos + 1)
-    let from = if len < 21 || p.pos < 10 { 0 } else { p.pos - 10 }
-    let to = if len < 21 { len } else { std.num.min(p.pos + 10, len) }
+    let (units, pos) = p.utf16()
+    let len = units.len()
+    if pos >= len { return SyntaxError { message: "Unexpected end of JSON input" } }
+    let token = incur.js.slice_utf16(units, pos, pos + 1)
+    let from = if len < 21 || pos < 10 { 0 } else { pos - 10 }
+    let to = if len < 21 { len } else { std.num.min(pos + 10, len) }
     let before = if from > 0 { "..." } else { "" }
     let after = if to < len { "..." } else { "" }
-    let context = incur.js.slice_utf16(p.units, from, to)
+    let context = incur.js.slice_utf16(units, from, to)
     SyntaxError { message: "Unexpected token '$token', $before\"$context\"$after is not valid JSON" }
 }
 
@@ -223,7 +247,7 @@ priv fn Parser.value(mut p: Parser) -> incur.Value fails { SyntaxError } {
 priv fn Parser.literal(mut p: Parser, word: str, move value: incur.Value) -> incur.Value fails { SyntaxError } {
     let bytes: [u8] = word
     for b in bytes {
-        if !p.take(b.to_u16()) { fail p.unexpected() }
+        if !p.take(b) { fail p.unexpected() }
     }
     move value
 }
@@ -268,21 +292,26 @@ priv fn Parser.array(mut p: Parser) -> incur.Value fails { SyntaxError } {
 
 priv fn Parser.string(mut p: Parser) -> str fails { SyntaxError } {
     p.pos += 1
-    let out: Vec<u16> = []
-    while !p.at_end() {
+    // Escapes can spell surrogate pairs, so text with any decodes through UTF-16.
+    let units: Option<Vec<u16>> = .None
+    while true {
+        let start = p.pos
+        while !p.at_end() && p.peek() >= 0x20 && p.peek() != '"' && p.peek() != '\\' { p.pos += 1 }
+        let run = std.text.from_utf8_lossy(p.bytes[start..p.pos])
+        if p.at_end() { break }
         let unit = p.peek()
         if unit == '"' {
             p.pos += 1
-            return std.utf16.utf16_to_utf8_lossy(out)
+            let .Some(decoded) = units else { return run }
+            decoded.append_cloned(std.utf16.utf8_to_utf16(run))
+            return std.utf16.utf16_to_utf8_lossy(decoded)
         }
         if unit < 0x20 { fail p.located("Bad control character in string literal in JSON") }
-        if unit == '\\' {
-            p.pos += 1
-            out.push(p.escape()?)
-        } else {
-            out.push(unit)
-            p.pos += 1
-        }
+        let decoded = units ?? []
+        decoded.append_cloned(std.utf16.utf8_to_utf16(run))
+        p.pos += 1
+        decoded.push(p.escape()?)
+        units = .Some(decoded)
     }
     fail p.located("Unterminated string in JSON")
 }
@@ -295,15 +324,14 @@ priv fn Parser.escape(mut p: Parser) -> u16 fails { SyntaxError } {
         for _ in 0..4 {
             p.pos += 1
             let next = p.peek()
-            let digit = if next < 0x80 { incur.js.hex_digit(next.to_u8()) } else { Option<u64>.None }
-            let .Some(nibble) = digit else { fail p.located("Bad Unicode escape in JSON") }
+            let .Some(nibble) = incur.js.hex_digit(next) else { fail p.located("Bad Unicode escape in JSON") }
             code = code * 16 + nibble.to_u16()
         }
         p.pos += 1
         return code
     }
     let decoded: u16 = match unit {
-        '"' | '\\' | '/' => unit,
+        '"' | '\\' | '/' => unit.to_u16(),
         'b' => 0x08,
         'f' => 0x0c,
         'n' => '\n',
@@ -331,7 +359,7 @@ priv fn Parser.number(mut p: Parser) -> incur.Value fails { SyntaxError } {
         if !p.digit() { fail p.located("Exponent part is missing a number in JSON") }
         p.digits()
     }
-    let text = incur.js.slice_utf16(p.units, start, p.pos)
+    let text = std.text.from_utf8_lossy(p.bytes[start..p.pos])
     // JavaScript has no negative zero integer, so `-0` is a float.
     if integer && text != "-0" {
         return try { .Int(std.num.parse_i64(text)?) } catch { std.Overflow | std.Malformed { .. } => .BigInt(text) }
