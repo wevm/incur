@@ -120,7 +120,7 @@ $ greet world
 
 ### Install
 
-Requires Blood 0.0.26.
+Requires Blood 0.0.28.
 
 ```sh
 blood pkg add https://github.com/wevm/incur --tag incur@0.13.1 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio

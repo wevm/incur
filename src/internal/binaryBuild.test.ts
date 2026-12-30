@@ -770,7 +770,10 @@ describe('Blood', () => {
       const { stdout } = await exec('sh', ['-c', script, 'clang', ...args], {
         env: { ...process.env, BLOOD_MUSL_SYSROOT: '/musl', PATH: `${bin}:${process.env.PATH}` },
       })
-      return stdout.trim().replace(/'?\/\S*entitlements\.plist'?/, '<entitlements>')
+      return stdout
+        .trim()
+        .replace(/\/\S*entitlements\.plist/, '<entitlements>')
+        .replace(/\/\S*align\.c/, '<align>')
     }
 
     const linux = ['--target=x86_64-unknown-linux-musl', '-static', '-L/musl/usr/lib']
@@ -786,7 +789,7 @@ describe('Blood', () => {
       clang('linux-x64-musl-baseline', [...linux, '@app.rsp', '-Xlinker', 'x', '-lm', '-o', 'app']),
     ).resolves.toBe('cc -target x86_64-linux-musl -o app -static @app.rsp -lm')
     await expect(clang('darwin-x64', [...mac, '@app.rsp'])).resolves.toBe(
-      'build-exe -target x86_64-macos.15.0 -lc -dead_strip -fstrip --entitlements <entitlements> -femit-bin=app @app.rsp',
+      'build-exe -target x86_64-macos.15.0 -lc -dead_strip -fstrip --entitlements <entitlements> -femit-bin=app <align> @app.rsp',
     )
   })
 

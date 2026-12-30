@@ -84,9 +84,17 @@ async function writeToolchain(options: Project.CompileOptions): Promise<Record<s
   // Two targets share each static program.
   if (await fs.stat(compiler).catch(() => undefined)) return env
 
-  const entitlements = path.join(directory, 'entitlements.plist')
   await fs.mkdir(directory, { recursive: true })
-  await fs.writeFile(entitlements, '<plist version="1.0"><dict/></plist>\n')
+  await fs.writeFile(
+    path.join(directory, 'entitlements.plist'),
+    '<plist version="1.0"><dict/></plist>\n',
+  )
+  // Zig's macOS linker aligns the first section of thread-local data only for its own variables, so
+  // later ones can lie at an address that crashes an Intel Mac. This variable aligns it for them.
+  await fs.writeFile(
+    path.join(directory, 'align.c'),
+    '__attribute__((used)) static _Thread_local _Alignas(16) char blood_tls_align[16] = {1};\n',
+  )
   if (target.startsWith('linux-')) {
     // Blood looks for musl before it links. Zig has its own, so these files only have to exist.
     const headers = path.join(sysroot, 'usr/include', triple)
@@ -106,12 +114,12 @@ async function writeToolchain(options: Project.CompileOptions): Promise<Record<s
     for (const file of ['libc.a', 'libm.a'])
       await execute('zig', ['ar', 'rcs', path.join(libraries, file), object], { cwd })
   }
-  await fs.writeFile(compiler, compilerScript(triple, entitlements), { mode: 0o755 })
+  await fs.writeFile(compiler, compilerScript(triple, directory), { mode: 0o755 })
   return env
 }
 
 /** Returns a script that takes the arguments of Clang from Blood, and runs Zig for one target. */
-function compilerScript(triple: string, entitlements: string): string {
+function compilerScript(triple: string, directory: string): string {
   return `#!/bin/sh
 case " $* " in
   # Zig passes these to its Clang unchanged.
@@ -148,8 +156,8 @@ case $command-$target in
   link-*-macos*)
     # Blood signs only a program that has room for a signature. For Intel Macs, Zig adds one only
     # to a program with entitlements, and only this command accepts those.
-    exec zig build-exe -target "$target" -lc -dead_strip -fstrip --entitlements '${entitlements}' \\
-      -femit-bin="$output" "$@" ;;
+    exec zig build-exe -target "$target" -lc -dead_strip -fstrip --entitlements '${directory}/entitlements.plist' \\
+      -femit-bin="$output" '${directory}/align.c' "$@" ;;
 esac
 exec zig cc -target "$target" -o "$output" "$@"
 `

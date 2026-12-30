@@ -7,7 +7,7 @@ namespace examples.network
 
 /// Sends requests over the network. It follows redirects and reaches `http:` and private addresses,
 /// as JavaScript's `fetch` does.
-pub layer Fetch: incur.Fetch needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub layer Fetch: incur.Fetch needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     fn send(request: incur.http.Request) -> incur.http.Response fails { incur.FetchFailed } {
         provide {
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
@@ -19,7 +19,7 @@ pub layer Fetch: incur.Fetch needs { std.sys.Net, std.sys.Clock, std.sys.Poll, s
 }
 
 /// Every service `serve` needs, with the network, for `provide` in a program's `main`.
-pub bundle Host = { std.sys.Host, http.DnsLookup, Fetch, incur.Updater.None }
+pub bundle Host = { std.sys.Host, http.DnsLookup, tls.Unaudited, Fetch, incur.Updater.None }
 
 /// Sends a request through any HTTP client. Every failure reports as `fetch failed`.
 pub fn execute(request: incur.http.Request) -> incur.http.Response needs { http.Client } fails { incur.FetchFailed } {
