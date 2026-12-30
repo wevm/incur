@@ -530,6 +530,7 @@ priv fn invalid_arguments(name: str) -> str { "Input validation error: Invalid a
 priv fn validate_input(ty: incur.Type, arguments: incur.Value, name: str) -> incur.Value fails { incur.Error } {
     let v = incur.Validator {}
     let parsed = v.parse(ty, .Some(arguments))
+    if v.failure is .Some(reason) { fail incur.Error.new("${invalid_arguments(name)}$reason") }
     if !v.issues.is_empty() { fail incur.Error.new("${invalid_arguments(name)}${issues_text(v.issues)}") }
     parsed ?? incur.Value.empty_object()
 }

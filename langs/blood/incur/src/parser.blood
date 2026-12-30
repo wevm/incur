@@ -148,7 +148,7 @@ priv fn refuse(message: str) fails { incur.Error } { fail incur.Error.new(messag
 pub fn validate(ty: incur.Type, input: incur.Value) -> incur.Value fails { incur.Error } {
     let v = incur.Validator {}
     let parsed = v.parse(ty, .Some(input))
-    if v.conflict is .Some(reason) { fail incur.Error { code: "VALIDATION_ERROR", message: "Validation failed\n\nDetails: $reason" } }
+    if v.failure is .Some(reason) { fail incur.Error { code: "VALIDATION_ERROR", message: "Validation failed\n\nDetails: $reason" } }
     if v.issues.is_empty() { return parsed ?? incur.Value.empty_object() }
     fail incur.Error.validation(v.issues, input)
 }

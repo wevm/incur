@@ -471,8 +471,9 @@ pub struct Validator {
     pub path: Vec<Value> = []
     /// Issues found so far.
     pub issues: Vec<Issue> = []
-    /// Why the results of an intersection could not merge, for which Zod throws.
-    pub conflict: Option<str> = .None
+    /// Why validation stopped without a result: the sides of an intersection did not merge, or a
+    /// pattern is not a regular expression. Zod throws for both.
+    pub failure: Option<str> = .None
 }
 
 /// Validates `value` against `ty`, applying defaults and stripping unknown object keys. Returns
@@ -535,8 +536,8 @@ priv fn Validator.parse_union(mut v: Validator, options: Vec<Type>, exclusive: b
     for option in options {
         let nested = Validator {}
         let parsed = nested.parse(option, value)
-        if nested.conflict.is_some() {
-            v.conflict = nested.conflict.clone()
+        if nested.failure.is_some() {
+            v.failure = nested.failure.clone()
             return .None
         }
         if nested.issues.is_empty() {
@@ -576,8 +577,8 @@ priv fn Validator.parse_intersection(mut v: Validator, sides: Vec<Type>, value: 
     for i in 0..sides.len() {
         let nested = Validator { path: v.path.clone() }
         let parsed = nested.parse(sides[i], value)
-        if nested.conflict.is_some() {
-            v.conflict = nested.conflict.clone()
+        if nested.failure.is_some() {
+            v.failure = nested.failure.clone()
             return .None
         }
         let keys: Vec<Value> = []
@@ -598,7 +599,7 @@ priv fn Validator.parse_intersection(mut v: Validator, sides: Vec<Type>, value: 
     if v.issues.len() > before || results.len() < sides.len() { return .None }
     let at: Vec<Value> = []
     let merged = merge(results[0], results[1], mut at)
-    if merged.is_none() { v.conflict = .Some("Unmergable intersection. Error path: ${incur.json.stringify(.Array(at))}") }
+    if merged.is_none() { v.failure = .Some("Unmergable intersection. Error path: ${incur.json.stringify(.Array(at))}") }
     merged
 }
 
@@ -683,11 +684,16 @@ priv fn Validator.parse_present(mut v: Validator, ty: Type, value: Value) -> Opt
         .String { bounds, format, patterns } => if value is .Str(text) {
             let before = v.issues.len()
             v.check_bounds(.Int(incur.js.utf16_len(text).to_i64()), bounds, "string")
-            if format is .Some(f) && !pattern_matches(f.pattern, text) {
+            if format is .Some(f) && pattern_matches(f.pattern, text) != .Some(true) {
                 v.issue(.InvalidFormat { format: f.name.clone(), pattern: f.pattern.clone() }, f.message)
             }
             for pattern in patterns {
-                if !pattern_matches(pattern, text) {
+                let matches = pattern_matches(pattern, text)
+                if matches.is_none() {
+                    v.failure = .Some("Invalid regular expression: /$pattern/")
+                    return .None
+                }
+                if matches == .Some(false) {
                     v.issue(.InvalidFormat { format: "regex", pattern: "/$pattern/" }, "Invalid string: must match pattern /$pattern/")
                 }
             }
@@ -731,9 +737,13 @@ priv fn Validator.parse_number(mut v: Validator, ty: Type, bounds: Bounds, value
     if integer && value is .Float(_) { .Some(.Int(number.to_i64())) } else { .Some(value.clone()) }
 }
 
-/// Whether a pattern matches. Patterns the regular expression engine refuses always match.
-priv fn pattern_matches(pattern: str, text: str) -> bool {
-    try { regex.is_match(regex.Matcher.compile(pattern, regex.CompileOptions {})?, text) } catch { regex.Refused { .. } => true }
+/// Whether text matches a pattern, or `.None` when the pattern does not compile. The PCRE engine
+/// takes what the linear one refuses, such as lookahead.
+priv fn pattern_matches(pattern: str, text: str) -> Option<bool> {
+    let linear = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    if linear is .Ok(matcher) { return .Some(regex.is_match(matcher, text)) }
+    let matcher = regex.compile_pcre(pattern) catch { regex.Refused { .. } => return .None }
+    .Some(matcher.is_match(text))
 }
 
 /// Records an issue at the current path.

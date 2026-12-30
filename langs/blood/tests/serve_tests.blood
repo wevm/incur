@@ -268,3 +268,21 @@ test "a root command's output policy hides its result from people" {
         }
     }
 }
+
+test "string patterns use lookahead, and invalid ones refuse the input" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/p\":{\"post\":{\"operationId\":\"p\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"pattern\":\"(?=.*\\\\d).{3,}\"},\"bad\":{\"type\":\"string\",\"pattern\":\"[\"}}}}}},\"responses\":{}}}}}")) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: Vec<(str, u16, str)> = [
+            ("{\"code\":\"ab1\"}", 200, "\"code\":\"ab1\""),
+            ("{\"code\":\"abc\"}", 400, "Invalid string: must match pattern"),
+            ("{\"bad\":\"x\"}", 400, "Invalid regular expression: /[/"),
+        ]
+        for case in cases {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let response = server.handle(incur.http.Request { method: "POST", url: "http://localhost/api/p", headers, body: .Some(case.0.clone()) }, { _ => incur.Outcome.none() })
+            assert response.status == case.1 && response.body.contains(case.2)
+        }
+    }
+}

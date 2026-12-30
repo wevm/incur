@@ -194,6 +194,7 @@ priv fn render(cli: incur.Cli, params: incur.Value) -> incur.Value fails { incur
     if cli.prompts[at].args is .Some(ty) {
         let v = incur.Validator {}
         let parsed = v.parse(ty, .Some(args))
+        if v.failure is .Some(reason) { fail invalid("Invalid arguments for prompt $name: $reason") }
         if !v.issues.is_empty() { fail invalid("Invalid arguments for prompt $name: ${incur.mcp.issues_text(v.issues)}") }
         args = parsed ?? incur.Value.empty_object()
     } else if !args.is_object() {
