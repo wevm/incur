@@ -216,7 +216,8 @@ function runPort(
   const { env, input = '', program } = options
   const args = [JSON.stringify({ cli, program, requests, tty }), ...c.argv]
   const { error, status, stderr, stdout } = spawnSync(port!, args, { encoding: 'utf8', env, input })
-  if (error) throw error
+  // A CLI may exit without reading its input, which breaks the pipe. Its result is still complete.
+  if (error && (error as NodeJS.ErrnoException).code !== 'EPIPE') throw error
   return { exit: status ?? -1, stderr, stdout }
 }
 

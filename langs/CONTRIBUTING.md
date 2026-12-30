@@ -119,14 +119,14 @@ node tools/unicode_tables.mjs > src/unicode.zig && zig fmt src/unicode.zig   # r
 
 ## Blood
 
-Requires Blood 0.0.26, pinned in `workspace.blood`, and Clang.
+Requires Blood 0.0.26, pinned in `workspace.blood`, Clang, and `musl-dev`.
 
 ```sh
 cd langs/blood
 blood check && blood lint                                        # lint exits 1 on warnings; advice may stay
 blood test                                                       # API and derive tests
 node scripts/readme.ts                                           # compiles README programs, checks `# →` output
-blood build incur_tests.differential.main -o /tmp/blood-cases    # serves one differential case per process
+blood build incur_tests.differential.main --target x86_64-unknown-linux-musl -o /tmp/blood-cases   # one case per process
 cd ../.. && node --import tsx langs/_differential/compare.ts /tmp/blood-cases   # about 4 minutes
 ```
 
