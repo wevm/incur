@@ -4,9 +4,10 @@
  * files, the installer, the installed programs, and the errors of the build. It prints each check
  * that fails and exits with 1 when any does.
  *
- * Usage: `node --import tsx langs/_binaries/compare.ts <language> [--alpine]` from any directory,
+ * Usage: `node --import tsx langs/_binaries/compare.ts <language> [options]` from any directory,
  * with Bun and the compiler of the language on `PATH`. `--alpine` also installs and runs the
- * program in Alpine Linux, with Docker.
+ * program in Alpine Linux, with Docker. `--output <directory>` keeps the release files, and
+ * `--release <directory>` installs and runs those from another computer instead of building.
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -17,7 +18,7 @@ import * as url from 'node:url'
 import { parseArgs } from 'node:util'
 import { gunzipSync } from 'node:zlib'
 
-import { hostTarget, targets } from '../../src/internal/binaryBuild.js'
+import * as BinaryBuild from '../../src/internal/binaryBuild.js'
 
 /** How the fixture of a language is built. */
 type Fixture = {
@@ -33,12 +34,7 @@ type Fixture = {
 
 type Result = { exit: number; stderr: string; stdout: string }
 
-type Build = {
-  artifacts: { asset: string; executable: string; sha256: string; target: string }[]
-  checksums: string
-  installers: { shell: string }
-  output: string
-}
+type Build = Pick<BinaryBuild.build.Result, 'artifacts' | 'checksums' | 'output'>
 
 const dir = path.dirname(url.fileURLToPath(import.meta.url))
 const root = path.resolve(dir, '../..')
@@ -80,16 +76,20 @@ const cases = [
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
-  options: { alpine: { type: 'boolean', default: false } },
+  options: {
+    alpine: { type: 'boolean', default: false },
+    output: { type: 'string' },
+    release: { type: 'string' },
+  },
 })
 const language = positionals[0] ?? ''
 const fixture = fixtures[language]
-if (!fixture) throw new Error(`Usage: compare.ts <${Object.keys(fixtures).join('|')}> [--alpine]`)
+if (!fixture) throw new Error(`Usage: compare.ts <${Object.keys(fixtures).join('|')}>`)
 
 const work = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'incur-binaries-')))
 const home = path.join(work, 'home')
 fs.mkdirSync(home)
-const host = hostTarget()
+const host = BinaryBuild.hostTarget()
 const release = {
   BINARY_NAME: 'frog',
   EXPECTED_VERSION: '1.2.3',
@@ -111,23 +111,29 @@ console.log(`${language}: ${checks - failed} of ${checks} checks match`)
 if (failed > 0) process.exitCode = 1
 
 async function main(fixture: Fixture) {
-  // The reference compiles the program of this computer. Placeholders stand for the others, so
-  // that it does not download a Bun runtime for each.
+  // The reference compiles only the program of this computer, so that it does not download a Bun
+  // runtime for each of the others.
   const reference = path.join(dir, 'typescript')
-  const placeholders = path.join(work, 'placeholders')
-  fs.mkdirSync(placeholders)
-  for (const target of targets) {
-    if (target === host) continue
-    const extension = target.startsWith('windows-') ? '.exe' : ''
-    fs.writeFileSync(path.join(placeholders, `frog-${target}${extension}`), target)
-  }
-  const expected = build(reference, fixtures.typescript!.entry, 'reference', [
-    '--prebuilt',
-    placeholders,
-  ])
+  const expected = await BinaryBuild.build({
+    cwd: reference,
+    entry: fixtures.typescript!.entry,
+    async execute(command, args, { cwd, target }) {
+      const file = args.find((arg) => arg.startsWith('--outfile='))?.slice('--outfile='.length)
+      if (file && target !== host) return fs.writeFileSync(file, target!)
+      const { exit, stderr, stdout } = run(command, args, { cwd })
+      if (exit !== 0) throw new Error(stderr)
+      return stdout
+    },
+    installer: true,
+    output: path.join(work, 'reference'),
+    repository: release.GITHUB_REPOSITORY,
+    tag: release.RELEASE_TAG,
+    version: release.EXPECTED_VERSION,
+  })
+  if (values.release) return compareProgram(expected.output, path.resolve(values.release))
 
   const directory = fixture.setup?.(path.join(work, 'project')) ?? path.join(dir, language)
-  const received = build(directory, fixture.entry, 'release', [])
+  const received = build(directory, fixture.entry, path.resolve(values.output ?? `${work}/release`))
   const held = received.artifacts.map(({ target }) => target)
   console.log(`${language}: built ${held.join(', ')} on ${host}`)
 
@@ -138,7 +144,6 @@ async function main(fixture: Fixture) {
       .map(({ asset, target }) => `${target} ${path.basename(asset)}`)
       .sort()
   equal('asset names', names(expected), names(received))
-  equal('program for this computer', true, held.includes(host!))
   equal(
     'SHA256SUMS',
     received.artifacts.map(({ asset }) => `${sha256(asset)}  ${path.basename(asset)}`),
@@ -156,26 +161,7 @@ async function main(fixture: Fixture) {
       )
   }
 
-  // Installer.
-  const script = (value: Build) => fs.readFileSync(value.installers.shell, 'utf8')
-  const guard = /^case "\$target" in\n[^]*?\nesac\n\n/m
-  equal('install.sh', script(expected), script(received).replace(guard, ''))
-  const missing = ['darwin-arm64', 'linux-x64-musl-baseline'].find((item) => !held.includes(item))
-  if (missing)
-    equal(
-      'installer without a program for the computer',
-      { exit: 1, stderr: `error: frog 1.2.3 has no program for ${missing}\n`, stdout: '' },
-      installAs(received, missing),
-    )
-  const programs = [expected, received].map((value) => install(value))
-
-  // Installed programs.
-  const runInAlpine = values.alpine ? alpine(received) : undefined
-  for (const argv of cases) {
-    const [reference, port] = programs.map((program) => run(program, argv, { env: { HOME: home } }))
-    equal(`frog ${argv.join(' ')}`, reference, port)
-    if (runInAlpine) equal(`frog ${argv.join(' ')} in Alpine`, reference, runInAlpine(argv))
-  }
+  compareProgram(expected.output, received.output)
 
   // Errors.
   const error = (cwd: string, entry: string, args: string[]) => {
@@ -193,9 +179,6 @@ async function main(fixture: Fixture) {
       .replace(`: ${entry}`, ': <entry>')
       // Each language supports its own targets.
       .replace(/(?<=Supported targets: ).*/, '<targets>')
-      // The reason and the alternative belong to the language.
-      .replace(/^.* only builds for .*?this computer/, '<reason>')
-      .replace(', or pass --no-aot', '')
     return { exit, message, stderr }
   }
   const both = (name: string, args: string[], entry: 'entry' | 'missing' = 'entry') =>
@@ -207,13 +190,23 @@ async function main(fixture: Fixture) {
   both('missing entry', ['--version', '1.2.3'], 'missing')
   both('invalid version', ['--version', 'nope', ...flags])
   both('unknown target', ['--version', '1.2.3', '--target', 'freebsd-x64'])
-  const other = host?.startsWith('darwin-') ? 'linux-arm64-musl' : 'darwin-arm64'
-  if (language !== 'typescript' && !held.includes(other))
-    equal(
-      'target of another computer',
-      error(reference, fixtures.typescript!.entry, ['--aot', '--target', other]),
-      error(directory, fixture.entry, ['--version', '1.2.3', '--target', other]),
-    )
+  both('installer for some targets', ['--version', '1.2.3', '--target', 'darwin-arm64', ...flags])
+}
+
+/** Compares the installers in two release directories, and what the installed programs print. */
+function compareProgram(expected: string, received: string) {
+  const releases = [expected, received]
+  const [reference, script] = releases.map((directory) =>
+    fs.readFileSync(path.join(directory, 'install.sh'), 'utf8'),
+  )
+  equal('install.sh', reference, script)
+  const programs = releases.map(install)
+  const runInAlpine = values.alpine ? alpine(received) : undefined
+  for (const argv of cases) {
+    const [reference, port] = programs.map((program) => run(program, argv, { env: { HOME: home } }))
+    equal(`frog ${argv.join(' ')}`, reference, port)
+    if (runInAlpine) equal(`frog ${argv.join(' ')} in Alpine`, reference, runInAlpine(argv))
+  }
 }
 
 /** Counts a check, and prints both values when they differ. */
@@ -226,7 +219,7 @@ function equal(name: string, expected: unknown, received: unknown) {
 }
 
 /** Builds a fixture with the CLI of this repository. */
-function build(cwd: string, entry: string, output: string, args: string[]): Build {
+function build(cwd: string, entry: string, output: string): Build {
   const result = incur(cwd, [
     'build',
     entry,
@@ -234,9 +227,8 @@ function build(cwd: string, entry: string, output: string, args: string[]): Buil
     '--version',
     '1.2.3',
     '--output',
-    path.join(work, output),
+    output,
     ...flags,
-    ...args,
   ])
   if (result.exit !== 0) throw new Error(`incur build failed: ${result.stdout}${result.stderr}`)
   return JSON.parse(result.stdout) as Build
@@ -248,34 +240,18 @@ function incur(cwd: string, args: string[]) {
 }
 
 /** Runs the installer from local files, and returns the installed program. */
-function install(value: Build) {
-  const directory = `${value.output}-installed`
-  const script = path.join(root, 'release/scripts/test-installer.sh')
-  const { exit, stderr } = run('sh', [script, value.output, directory], {
+function install(output: string) {
+  const directory = fs.mkdtempSync(path.join(work, 'installed-'))
+  const { exit, stderr } = run('sh', [path.join(dir, 'test-installer.sh'), output, directory], {
     env: { ...release, HOME: home },
   })
-  equal(`installer of ${path.basename(value.output)}`, { exit: 0, stderr: '' }, { exit, stderr })
+  equal(`installer of ${path.basename(output)}`, { exit: 0, stderr: '' }, { exit, stderr })
   return path.join(directory, 'frog')
 }
 
-/** Runs the installer as a computer of another target would. */
-function installAs(value: Build, target: string) {
-  const bin = fs.mkdtempSync(path.join(work, 'bin-'))
-  const [system, machine] = target.split('-') as [string, string]
-  const names = { arm64: 'arm64', darwin: 'Darwin', linux: 'Linux', x64: 'x86_64' }
-  const print = (text: string) => `printf '%s\\n' '${text}'`
-  const uname = `#!/bin/sh\nif [ "$1" = -s ]; then ${print(names[system as 'linux'])}; else ${print(names[machine as 'x64'])}; fi\n`
-  fs.writeFileSync(path.join(bin, 'uname'), uname, { mode: 0o755 })
-  fs.writeFileSync(path.join(bin, 'ldd'), `#!/bin/sh\n${print('musl libc')}\n`, { mode: 0o755 })
-  return run('sh', [value.installers.shell], {
-    env: { HOME: home, PATH: `${bin}:${process.env.PATH}` },
-  })
-}
-
 /** Installs a program in an Alpine Linux container, and returns a function that runs it there. */
-function alpine(value: Build) {
-  const scripts = path.join(root, 'release/scripts')
-  const volumes = [`${scripts}:/scripts:ro`, `${value.output}:/release:ro`]
+function alpine(output: string) {
+  const volumes = [`${dir}:/scripts:ro`, `${output}:/release:ro`]
   const env = Object.entries(release).map(([key, value]) => `${key}=${value}`)
   const container = docker([
     'run',

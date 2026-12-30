@@ -14,6 +14,8 @@ if [[ "$(git rev-parse HEAD)" != "$EXPECTED_COMMIT" ]]; then
   fail 'The checked-out commit does not match the validated release tag.'
 fi
 
+if [[ "${LANGUAGE:-typescript}" != 'typescript' ]]; then exit; fi
+
 version="$(node -p "require('./package.json').version")"
 if [[ "$version" != "$EXPECTED_VERSION" ]]; then
   fail 'package.json changed between release validation and checkout.'

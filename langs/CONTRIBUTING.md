@@ -95,9 +95,9 @@ and build errors:
 node --import tsx langs/_binaries/compare.ts blood --alpine   # --alpine also runs it in Alpine, with Docker
 ```
 
-It needs Bun 1.5 and the compiler of the language on `PATH`. Blood on Linux also needs what
-[`setup-blood-linux.sh`](../release/scripts/setup-blood-linux.sh) installs. CI runs every language on
-Linux and macOS, because each computer can only run its own program.
+It needs Bun 1.5 and what [`setup-compiler.sh`](../release/scripts/setup-compiler.sh) installs for the
+language. CI builds every language on Linux and macOS, and also runs the release files from Linux on
+Apple silicon and Intel Macs and on ARM64 Linux with `--release`.
 
 ## Rust
 

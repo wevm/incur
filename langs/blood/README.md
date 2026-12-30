@@ -314,7 +314,7 @@ my-cli users --token-limit 20 --token-offset 20  # page through long output
 npx incur build app.main --version 0.1.0 --installer --repository owner/my-cli
 ```
 
-Copy this workflow to `.github/workflows/binary-release.yml` to build and test each platform, and to publish the GitHub release:
+Copy this workflow to `.github/workflows/binary-release.yml` to build, test, and release the CLI:
 
 ```yaml
 name: Binary Release
@@ -322,18 +322,20 @@ name: Binary Release
 on:
   workflow_dispatch:
 
+concurrency:
+  group: binary-release
+
 jobs:
   release:
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
-    with:
-      language: blood
-      entry: app.main
-      version_file: src/version.blood
+    steps:
+      - id: release
+        uses: wevm/incur/release@v1
 ```
 
-It releases the version in `src/version.blood`, and does nothing when that release exists. The [guide](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-workflow-for-other-languages) lists every input.
+It creates a GitHub release for the version in `src/version.blood`, and does nothing when that release exists. The defaults are `entry: app.main` and `version_file: src/version.blood`, and `name` names the program. The [guide](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-action) lists every input.
 
 To build one binary yourself on Linux, compile it for musl. It links statically, so it starts about a third faster and runs on any distribution:
 

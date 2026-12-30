@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
@@ -41,14 +40,44 @@ afterEach(async () => {
   await rm(directory, { force: true, recursive: true })
 })
 
-describe.skipIf(process.platform === 'win32')('plan.sh', () => {
+describe.skipIf(process.platform === 'win32')('detect.sh', () => {
+  test.each([
+    [[], {}, 'typescript', './src/bin.ts', 'package.json'],
+    [['src/bin.ts', 'Cargo.toml'], {}, 'typescript', './src/bin.ts', 'package.json'],
+    [['Cargo.toml'], { ENTRY: './cli.ts' }, 'typescript', './cli.ts', 'package.json'],
+    [['workspace.blood'], {}, 'blood', 'app.main', 'src/version.blood'],
+    [['workspace.blood'], { ENTRY: 'cli.main', VERSION_FILE: 'v' }, 'blood', 'cli.main', 'v'],
+    [['pyproject.toml'], {}, 'python', '.', './pyproject.toml'],
+    [['Cargo.toml', 'package.json'], { ENTRY: '.' }, 'rust', '.', './Cargo.toml'],
+    [['cli/build.zig'], { ENTRY: 'cli' }, 'zig', 'cli', 'cli/build.zig.zon'],
+    [['Cargo.toml', 'build.zig'], { REQUESTED_LANGUAGE: 'zig' }, 'zig', '.', './build.zig.zon'],
+  ])('finds %j with %j', async (files, env, language, entry, version_file) => {
+    for (const file of files) {
+      await mkdir(dirname(join(repository, file)), { recursive: true })
+      await writeFile(join(repository, file), '{}')
+    }
+    await expect(outputs('detect.sh', env)).resolves.toMatchObject({
+      entry,
+      language,
+      version_file,
+    })
+  })
+
+  test('asks for the language when there are several', async () => {
+    for (const file of ['Cargo.toml', 'build.zig']) await writeFile(join(repository, file), '')
+    await expect(outputs('detect.sh', {})).rejects.toThrow('Found several languages: rust zig')
+    await expect(outputs('detect.sh', { REQUESTED_LANGUAGE: 'go' })).rejects.toThrow(
+      'Unsupported language: go',
+    )
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('plan-release.sh', () => {
   test('releases the declared version', async () => {
     await expect(plan()).resolves.toEqual({
       commit,
-      release: 'true',
-      tag: 'v1.2.3',
+      release_tag: 'v1.2.3',
       version: '1.2.3',
-      version_file: 'version.blood',
     })
   })
 
@@ -58,7 +87,7 @@ describe.skipIf(process.platform === 'win32')('plan.sh', () => {
   ])('appends the time of the push %s', async (PUSHED_AT, version) => {
     await expect(plan({ PUSHED_AT, TAG_PREFIX: 'cli@', TIMESTAMP: 'true' })).resolves.toMatchObject(
       {
-        tag: `cli@${version}`,
+        release_tag: `cli@${version}`,
         version,
       },
     )
@@ -66,7 +95,7 @@ describe.skipIf(process.platform === 'win32')('plan.sh', () => {
 
   test('skips a version that is already released', async () => {
     await writeState({ releases: [release('v1.2.3')], tags: { 'v1.2.3': 'a'.repeat(40) } })
-    await expect(plan()).resolves.toEqual({ release: 'false' })
+    await expect(plan()).resolves.toEqual({})
   })
 
   test('skips workflow runs that are not a successful push to the repository', async () => {
@@ -76,13 +105,13 @@ describe.skipIf(process.platform === 'win32')('plan.sh', () => {
       RUN_EVENT: 'push',
       RUN_REPOSITORY: 'wevm/demo',
     }
-    await expect(plan(run)).resolves.toMatchObject({ release: 'true' })
+    await expect(plan(run)).resolves.toMatchObject({ commit })
     for (const override of [
       { RUN_CONCLUSION: 'failure' },
       { RUN_EVENT: 'pull_request' },
       { RUN_REPOSITORY: 'someone/demo' },
     ])
-      await expect(plan({ ...run, ...override })).resolves.toEqual({ release: 'false' })
+      await expect(plan({ ...run, ...override })).resolves.toEqual({})
   })
 
   test('refuses a tag of another commit, pull requests, and unusable input', async () => {
@@ -91,7 +120,6 @@ describe.skipIf(process.platform === 'win32')('plan.sh', () => {
     await expect(plan({ SOURCE_REF: 'refs/pull/12/merge' })).rejects.toThrow('not a pull request')
     await expect(plan({ EVENT_NAME: 'pull_request_target' })).rejects.toThrow('not a pull request')
     await expect(plan({ TAG_PREFIX: 'cli' })).rejects.toThrow('Invalid release tag: cli1.2.3')
-    await expect(plan({ VERSION_FILE: '' })).rejects.toThrow('Set version_file')
     await expect(plan({ VERSION_FILE: 'missing' })).rejects.toThrow('does not exist: missing')
   })
 
@@ -99,7 +127,7 @@ describe.skipIf(process.platform === 'win32')('plan.sh', () => {
     await rm(join(directory, 'state.json'))
     await expect(
       plan({ PUBLISH: 'false', SOURCE_REF: 'refs/pull/12/merge' }),
-    ).resolves.toMatchObject({ release: 'true' })
+    ).resolves.toMatchObject({ commit })
   })
 
   test('does not treat GitHub failures as a missing release', async () => {
@@ -110,13 +138,13 @@ describe.skipIf(process.platform === 'win32')('plan.sh', () => {
 
 describe.skipIf(process.platform !== 'linux')('create-release.sh', () => {
   test('publishes a draft that holds every asset', async () => {
-    await writeRelease()
+    const files = await writeRelease()
     await create()
 
     const { calls, releases } = await readState()
     expect(calls).toEqual([
       `create v1.2.3 ${commit}`,
-      'upload v1.2.3 demo-linux-x64-musl-baseline.gz SHA256SUMS install.sh',
+      `upload v1.2.3 ${files.join(' ')}`,
       'publish v1.2.3 latest=true',
     ])
     expect(releases).toMatchObject([{ draft: false, tag_name: 'v1.2.3' }])
@@ -162,18 +190,6 @@ describe.skipIf(process.platform !== 'linux')('create-release.sh', () => {
     await expect(create()).rejects.toThrow('identifies commit aaaa')
     expect((await readState()).calls).toEqual([])
   })
-
-  test('changes nothing when the files do not match the checksums', async () => {
-    const files = await writeRelease()
-    await writeFile(join(files, 'extra.gz'), 'extra')
-    await expect(create()).rejects.toThrow('holds a file that SHA256SUMS does not list')
-    await rm(join(files, 'extra.gz'))
-    await writeFile(join(files, 'demo-linux-x64-musl-baseline.gz'), 'damaged')
-    await expect(create()).rejects.toThrow('checksum')
-    await rm(join(files, 'demo-linux-x64-musl-baseline.gz'))
-    await expect(create()).rejects.toThrow('is not a regular file')
-    expect((await readState()).calls).toEqual([])
-  })
 })
 
 describe.skipIf(process.platform === 'win32')('version.sh', () => {
@@ -215,12 +231,9 @@ async function readState() {
   return { ...state, calls: state.calls ?? [] }
 }
 
-async function plan(env: NodeJS.ProcessEnv = {}) {
-  const output = join(directory, 'output')
-  await writeFile(output, '')
-  await run('plan.sh', {
+function plan(env: NodeJS.ProcessEnv = {}) {
+  return outputs('prepare-release.sh', {
     EVENT_NAME: 'push',
-    GITHUB_OUTPUT: output,
     LANGUAGE: 'blood',
     PUBLISH: 'true',
     TAG_PREFIX: 'v',
@@ -228,14 +241,22 @@ async function plan(env: NodeJS.ProcessEnv = {}) {
     VERSION_FILE: 'version.blood',
     ...env,
   })
-  const lines = (await readFile(output, 'utf8')).trim().split('\n')
+}
+
+/** Runs a script and returns its step outputs. */
+async function outputs(script: string, env: NodeJS.ProcessEnv) {
+  const output = join(directory, 'output')
+  await writeFile(output, '')
+  await run(script, { GITHUB_OUTPUT: output, ...env })
+  const lines = (await readFile(output, 'utf8')).split('\n').filter(Boolean)
   return Object.fromEntries(lines.map((line) => line.split('=', 2)))
 }
 
 function create(env: NodeJS.ProcessEnv = {}) {
   return run('create-release.sh', {
+    BINARY_NAME: 'demo',
+    BINARY_OUTPUT: join(directory, 'release'),
     EXPECTED_COMMIT: commit,
-    RELEASE_DIRECTORY: join(directory, 'release'),
     RELEASE_TAG: 'v1.2.3',
     VERSION: '1.2.3',
     ...env,
@@ -257,13 +278,10 @@ function run(script: string, env: NodeJS.ProcessEnv) {
 }
 
 async function writeRelease() {
-  const files = join(directory, 'release')
-  const asset = 'demo-linux-x64-musl-baseline.gz'
-  await mkdir(files)
-  await writeFile(join(files, asset), 'program')
-  await writeFile(join(files, 'install.sh'), 'installer')
-  const digest = createHash('sha256').update('program').digest('hex')
-  await writeFile(join(files, 'SHA256SUMS'), `${digest}  ${asset}\n`)
+  const names = ['demo-linux-x64-musl-baseline.gz', 'SHA256SUMS', 'install.sh']
+  const files = names.map((name) => join(directory, 'release', name))
+  await mkdir(join(directory, 'release'))
+  for (const file of files) await writeFile(file, 'fixture')
   return files
 }
 

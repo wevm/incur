@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Decides what release-binaries.yml releases, and refuses untrusted sources.
+# Plans a release that the action creates: the version in a file, unless it is already released.
 set -euo pipefail
 
 : "${EVENT_NAME:?}"
 : "${GH_TOKEN:?}"
 : "${GITHUB_OUTPUT:?}"
 : "${GITHUB_REPOSITORY:?}"
-: "${LANGUAGE:?}"
 : "${PUBLISH:?}"
 : "${TIMESTAMP:?}"
+: "${VERSION_FILE:?}"
 
 scripts="$(cd "$(dirname "$0")" && pwd)"
 
@@ -19,7 +19,6 @@ fail() {
 
 skip() {
   printf '::notice::%s\n' "$1"
-  printf 'release=false\n' >> "$GITHUB_OUTPUT"
   exit 0
 }
 
@@ -34,17 +33,7 @@ if [[ "$PUBLISH" == 'true' && ("${SOURCE_REF:-}" == refs/pull/* || "$EVENT_NAME"
   fail 'Run binary releases from a trusted push or manual workflow, not a pull request.'
 fi
 
-version_file="${VERSION_FILE:-}"
-if [[ -z "$version_file" ]]; then
-  case "$LANGUAGE" in
-    blood) fail 'Set version_file to the Blood file that declares the version.' ;;
-    python) version_file='pyproject.toml' ;;
-    rust) version_file='Cargo.toml' ;;
-    zig) version_file='build.zig.zon' ;;
-    *) fail "Unsupported language: $LANGUAGE. Expected blood, python, rust, or zig." ;;
-  esac
-fi
-version="$(bash "$scripts/version.sh" "$version_file")"
+version="$(bash "$scripts/version.sh" "$VERSION_FILE")"
 if [[ "$TIMESTAMP" == 'true' ]]; then
   # The time of the push, so that a second attempt has the same version.
   time="${PUSHED_AT:-now}"
@@ -70,8 +59,6 @@ fi
 
 {
   printf 'commit=%s\n' "$commit"
-  printf 'release=true\n'
-  printf 'tag=%s\n' "$tag"
+  printf 'release_tag=%s\n' "$tag"
   printf 'version=%s\n' "$version"
-  printf 'version_file=%s\n' "$version_file"
 } | tee -a "$GITHUB_OUTPUT"

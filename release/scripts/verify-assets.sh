@@ -20,11 +20,18 @@ expected=(
   "${BINARY_NAME}-linux-arm64-musl.gz"
   "${BINARY_NAME}-linux-x64-glibc-baseline.gz"
   "${BINARY_NAME}-linux-x64-musl-baseline.gz"
-  "${BINARY_NAME}-windows-arm64.exe.gz"
-  "${BINARY_NAME}-windows-x64-baseline.exe.gz"
 )
+installers=(install.sh)
+# Only TypeScript CLIs have Windows programs.
+if [[ "${LANGUAGE:-typescript}" == 'typescript' ]]; then
+  expected+=(
+    "${BINARY_NAME}-windows-arm64.exe.gz"
+    "${BINARY_NAME}-windows-x64-baseline.exe.gz"
+  )
+  installers+=(install.ps1)
+fi
 
-for asset in "${expected[@]}" SHA256SUMS install.ps1 install.sh; do
+for asset in "${expected[@]}" SHA256SUMS "${installers[@]}"; do
   file="$BINARY_OUTPUT/$asset"
   if [[ ! -f "$file" || ! -s "$file" || -L "$file" ]]; then
     fail "Release asset is not a regular file: ${file}."
@@ -53,6 +60,7 @@ diff -u "$expected_assets" "$checksum_assets"
   sha256sum --check --strict SHA256SUMS
   for asset in "${expected[@]}"; do gzip -t "$asset"; done
   sh -n install.sh
+  if [[ "${#installers[@]}" -eq 1 ]]; then exit; fi
 
   command -v pwsh > /dev/null 2>&1 || {
     fail 'PowerShell is required to validate install.ps1.'

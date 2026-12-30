@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
+# Resolves the release that receives the files. Without `release_tag`, the package manager has
+# already created the release of a TypeScript CLI, and the action creates it for other languages.
 set -euo pipefail
 
 : "${GH_TOKEN:?}"
 : "${GITHUB_OUTPUT:?}"
 : "${GITHUB_REPOSITORY:?}"
 
+scripts="$(cd "$(dirname "$0")" && pwd)"
+
 fail() {
   printf '%s\n' "$1" >&2
   exit 1
 }
 
-package_name="$(node -p "require('./package.json').name")"
-version="$(node -p "require('./package.json').version")"
+if [[ "${LANGUAGE:-typescript}" == 'typescript' ]]; then
+  package_name="$(node -p "require('./package.json').name")"
+  version="$(node -p "require('./package.json').version")"
+elif [[ -n "${REQUESTED_RELEASE_TAG:-}" ]]; then
+  package_name="${TAG_PREFIX%@}"
+  version="$(bash "$scripts/version.sh" "${VERSION_FILE:?}")"
+else
+  exec bash "$scripts/plan-release.sh"
+fi
 if [[ -z "$package_name" || "$package_name" == 'undefined' ]]; then
   fail 'package.json must contain a package name.'
 fi

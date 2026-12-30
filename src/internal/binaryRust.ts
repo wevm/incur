@@ -2,7 +2,13 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 
 import type { Target } from './binaryBuild.js'
-import { type Language, manifestDirectory, sameSystem, unixTargets } from './binaryLanguage.js'
+import {
+  type Language,
+  manifestDirectory,
+  requireTool,
+  unixTargets,
+  usesZig,
+} from './binaryLanguage.js'
 
 /** Rust targets by canonical target. Static Linux programs run with glibc and with musl. */
 const rustTargets: Partial<Record<Target, string>> = {
@@ -72,16 +78,24 @@ export const rust: Language = {
       targets: unixTargets,
       version: program.package.version,
       versionHint: 'Rust cannot embed a version, so set the one in the source to match.',
-      limit: ({ host }) => sameSystem('Rust', unixTargets, host),
-      async compile({ execute, file, target }) {
+      async prepare({ execute, host, targets }) {
+        const context = {
+          cwd: directory,
+          execute,
+          targets: targets.filter((target) => usesZig(target, host)),
+        }
+        await requireTool('Zig', ['zig', 'version'], context)
+        await requireTool('cargo-zigbuild', ['cargo-zigbuild', '--version'], context)
+      },
+      async compile({ execute, file, host, target }) {
         const triple = rustTargets[target]!
-        const args = ['build', '--release', '--manifest-path', manifest, '--target', triple]
-        // Rust's own linker and C runtime make static programs for both architectures.
-        const linker = `CARGO_TARGET_${triple.toUpperCase().replaceAll('-', '_')}_LINKER`
-        if (target.startsWith('linux-') && !process.env[linker])
-          args.push('--config', `target.${triple}.linker="rust-lld"`)
+        // Finds Zig, and compiles and links the C code of dependencies with it.
+        const command = usesZig(target, host) ? 'zigbuild' : 'build'
+        const args = [command, '--release', '--manifest-path', manifest, '--target', triple]
         args.push('--package', program.package.name, '--bin', program.name)
-        await execute('cargo', args, { cwd: directory, target })
+        // Zig asks for a newer macOS than Rust does.
+        const env = { MACOSX_DEPLOYMENT_TARGET: process.env.MACOSX_DEPLOYMENT_TARGET ?? '11.0' }
+        await execute('cargo', args, { cwd: directory, env, target })
         await fs.copyFile(
           path.join(metadata.target_directory, triple, 'release', program.name),
           file,
@@ -94,12 +108,6 @@ export const rust: Language = {
 /** Reads the packages of a Cargo project. */
 async function readMetadata(options: Language.DetectOptions, cwd: string): Promise<Metadata> {
   const args = ['metadata', '--no-deps', '--format-version', '1']
-  try {
-    await options.execute('cargo', ['--version'], { cwd })
-  } catch (error) {
-    throw new Error('Cargo is required to build standalone binaries. Install Rust and try again.', {
-      cause: error,
-    })
-  }
+  await requireTool('Cargo', ['cargo', '--version'], { cwd, execute: options.execute })
   return JSON.parse((await options.execute('cargo', args, { cwd })) || '{}') as Metadata
 }

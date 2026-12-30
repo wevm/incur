@@ -587,37 +587,6 @@ describe('build', () => {
     ).rejects.toThrow('Failed to build target windows-arm64: compiler failed for windows-arm64')
   })
 
-  test('packages prebuilt programs and compiles the rest', async () => {
-    const prebuilt = join(directory, 'prebuilt')
-    await mkdir(prebuilt)
-    await writeFile(join(prebuilt, 'frog-darwin-arm64'), 'prebuilt')
-    const compiled: (Target | undefined)[] = []
-    const execute: build.Execute = async (_command, args, context) => {
-      if (args[0] === '--version') return
-      compiled.push(context.target)
-      const file = args.find((arg) => arg.startsWith('--outfile='))!.slice('--outfile='.length)
-      await writeFile(file, 'compiled')
-    }
-    const options = { entry, execute, name: 'frog', version: '1.0.0' }
-
-    const result = await build({
-      ...options,
-      prebuilt,
-      targets: ['darwin-arm64', 'linux-arm64-musl'],
-    })
-
-    expect(compiled).toEqual(['linux-arm64-musl'])
-    const contents = await Promise.all(
-      result.artifacts.map(async ({ asset }) =>
-        (await decompress(await readFile(asset))).toString(),
-      ),
-    )
-    expect(contents).toEqual(['prebuilt', 'compiled'])
-    await expect(build({ ...options, prebuilt: join(directory, 'missing') })).rejects.toThrow(
-      'Could not read prebuilt programs',
-    )
-  })
-
   const target = nativeTarget()
   test.runIf(target)(
     'creates and runs a real native Incur CLI',
@@ -694,9 +663,15 @@ describe('Blood', () => {
   const host = 'linux-x64-glibc-baseline'
   let calls: { args: string[]; cwd: string; env?: Record<string, string> | undefined }[]
   let reported: string
+  let script: string
 
   const execute: build.Execute = async (command, args, { cwd, env }) => {
+    if (command === 'zig') {
+      if (args[0] === 'cc') await writeFile(args.at(-1)!, 'object')
+      return
+    }
     if (command !== 'blood') return `${reported}\n`
+    if (env?.BLOOD_CC) script = await readFile(env.BLOOD_CC, 'utf8')
     calls.push({ args, cwd, env })
     if (args[0] === 'show' && args[1] === 'app.missing')
       throw new Error('error: not found: definition `app.missing`')
@@ -714,7 +689,7 @@ describe('Blood', () => {
     await writeFile(join(directory, 'package.lock'), 'Lock {}\n')
   })
 
-  test('builds static programs for the operating system of this computer', async () => {
+  test('builds every target with Zig on Linux', async () => {
     const result = await build({
       cwd: join(directory, 'src'),
       entry: 'app.main',
@@ -733,6 +708,8 @@ describe('Blood', () => {
     })
     expect(result.installers).toEqual({ shell: join(result.output, 'install.sh') })
     expect(result.artifacts.map(({ asset }) => basename(asset))).toEqual([
+      'app-darwin-arm64.gz',
+      'app-darwin-x64.gz',
       'app-linux-arm64-glibc.gz',
       'app-linux-x64-glibc-baseline.gz',
       'app-linux-arm64-musl.gz',
@@ -742,6 +719,8 @@ describe('Blood', () => {
       result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
     )
     expect(contents).toEqual([
+      'macos-arm64',
+      'macos-x64',
       'aarch64-unknown-linux-musl',
       'x86_64-unknown-linux-musl',
       'aarch64-unknown-linux-musl',
@@ -754,27 +733,83 @@ describe('Blood', () => {
       'build app.main',
     ])
     expect(calls.at(-1)).toMatchObject({ cwd: directory, env: { BLOOD_CPU: 'generic' } })
+    const builds = calls.filter(({ args }) => args[0] === 'build')
+    // Zig links macOS programs without link-time optimization.
+    expect(builds.map(({ args }) => args[args.indexOf('--lto') + 1])).toEqual([
+      'off',
+      'off',
+      'thin',
+      'thin',
+      'thin',
+      'thin',
+    ])
+    expect(builds.every(({ env }) => env?.BLOOD_CC && env.BLOOD_MUSL_SYSROOT)).toBe(true)
   })
 
-  test('packages the programs of another computer for every target', async () => {
-    const options = { cwd: directory, entry: 'app.main', execute, version: reported }
-    const mac = await build({ ...options, host: 'darwin-arm64', output: 'mac' })
-    expect(mac.artifacts.map(({ target }) => target)).toEqual(['darwin-arm64', 'darwin-x64'])
+  test('builds macOS programs with the compiler of a Mac', async () => {
+    await build({
+      cwd: directory,
+      entry: 'app.main',
+      execute,
+      host: 'darwin-arm64',
+      targets: ['darwin-arm64', 'linux-arm64-musl'],
+      version: reported,
+    })
+    const builds = calls.filter(({ args }) => args[0] === 'build')
+    expect(builds.map(({ env }) => typeof env?.BLOOD_CC)).toEqual(['undefined', 'string'])
+    expect(builds[0]!.args).toContain('thin')
+  })
 
-    const all = await build({ ...options, host, output: 'all', prebuilt: 'mac' })
-    expect(all.artifacts).toHaveLength(6)
-    expect(await readFile(all.artifacts[1]!.executable, 'utf8')).toBe('macos-x64')
+  test.skipIf(process.platform === 'win32')('translates Clang arguments for Zig', async () => {
+    const bin = join(directory, 'bin')
+    await mkdir(bin)
+    await writeFile(join(bin, 'zig'), '#!/bin/sh\nprintf "%s\\n" "$*"\n', { mode: 0o755 })
+    const options = { cwd: directory, entry: 'app.main', execute, host, version: reported } as const
+    const clang = async (target: Target, args: string[]) => {
+      await build({ ...options, targets: [target] })
+      const { stdout } = await exec('sh', ['-c', script, 'clang', ...args], {
+        env: { ...process.env, BLOOD_MUSL_SYSROOT: '/musl', PATH: `${bin}:${process.env.PATH}` },
+      })
+      return stdout.trim().replace(/'?\/\S*entitlements\.plist'?/, '<entitlements>')
+    }
+
+    const linux = ['--target=x86_64-unknown-linux-musl', '-static', '-L/musl/usr/lib']
+    const mac = ['-o', 'app', '--target=x86_64-apple-macosx15.0', '-Wl,-dead_strip']
+    await expect(
+      Promise.all([
+        clang('linux-x64-musl-baseline', ['--version']),
+        clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.ll']),
+        clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.c']),
+      ]),
+    ).resolves.toEqual([
+      'clang --version',
+      `clang ${linux.join(' ')} -c -o a.o -- a.ll`,
+      'cc -target x86_64-linux-musl -o a.o -static -c a.c',
+    ])
+    await expect(
+      clang('linux-x64-musl-baseline', [...linux, '@app.rsp', '-Xlinker', 'x', '-lm', '-o', 'app']),
+    ).resolves.toBe('cc -target x86_64-linux-musl -o app -static @app.rsp -lm')
+    await expect(clang('darwin-x64', [...mac, '@app.rsp'])).resolves.toBe(
+      'build-exe -target x86_64-macos.15.0 -lc -dead_strip -fstrip --entitlements <entitlements> -femit-bin=app @app.rsp',
+    )
   })
 
   test('reports what this computer cannot build', async () => {
     const options = { cwd: directory, entry: 'app.main', execute, host, version: '1.2.3' } as const
 
-    await expect(build({ ...options, targets: ['darwin-arm64', 'darwin-x64'] })).rejects.toThrow(
-      'Blood only builds for the operating system of this computer (linux-x64-glibc-baseline). Build darwin-arm64, darwin-x64 on their own platform.',
+    const withoutZig: build.Execute = async (command, ...rest) => {
+      if (command === 'zig') throw new Error('ENOENT')
+      return execute(command, ...rest)
+    }
+    await expect(
+      build({ ...options, execute: withoutZig, targets: ['darwin-arm64', 'darwin-x64'] }),
+    ).rejects.toThrow(
+      'Zig is required to build darwin-arm64, darwin-x64 on this computer. Install Zig, or select other targets with --target.',
     )
-    await expect(build({ ...options, host: undefined })).rejects.toThrow(
-      'Blood only builds for the operating system of this computer (unsupported platform).',
-    )
+    await expect(
+      build({ ...options, execute: withoutZig, host: 'darwin-arm64', version: reported }),
+    ).rejects.toThrow('Zig is required to build linux-arm64-glibc, linux-x64-glibc-baseline')
+    calls = []
     await expect(build({ ...options, targets: ['windows-arm64'] })).rejects.toThrow(
       'Unsupported target: windows-arm64. Supported targets: darwin-arm64, darwin-x64, linux-arm64-glibc',
     )
@@ -902,7 +937,7 @@ describe('Rust', () => {
   const execute: build.Execute = async (command, args) => {
     if (command !== 'cargo') return '1.2.3\n'
     if (args[0] === 'metadata') return JSON.stringify(metadata)
-    if (args[0] !== 'build') return
+    if (args[0] === '--version') return
     builds.push(args)
     const triple = args[args.indexOf('--target') + 1]!
     const program = args[args.indexOf('--bin') + 1]!
@@ -922,8 +957,6 @@ describe('Rust', () => {
   })
 
   beforeEach(async () => {
-    vi.stubEnv('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER', undefined)
-    vi.stubEnv('CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER', undefined)
     builds = []
     await rm(entry)
     const manifest = join(directory, 'Cargo.toml')
@@ -934,10 +967,6 @@ describe('Rust', () => {
     }
   })
 
-  afterEach(() => {
-    vi.unstubAllEnvs()
-  })
-
   test('builds with the package metadata', async () => {
     const options = { cwd: directory, entry: '.', execute }
     const result = await build({ ...options, host: 'linux-x64-glibc-baseline', installer: true })
@@ -946,27 +975,20 @@ describe('Rust', () => {
       name: 'frog',
       version: '1.2.3',
     })
-    expect(result.artifacts.map(({ target }) => target)).toEqual([
-      'linux-arm64-glibc',
-      'linux-x64-glibc-baseline',
-      'linux-arm64-musl',
-      'linux-x64-musl-baseline',
-    ])
+    expect(result.artifacts).toHaveLength(6)
     await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
       "repository='wevm/frog'",
     )
     await expect(readFile(result.artifacts[0]!.executable, 'utf8')).resolves.toBe(
-      'aarch64-unknown-linux-musl',
+      'aarch64-apple-darwin',
     )
     expect(builds[0]).toEqual([
-      'build',
+      'zigbuild',
       '--release',
       '--manifest-path',
       join(directory, 'Cargo.toml'),
       '--target',
-      'aarch64-unknown-linux-musl',
-      '--config',
-      'target.aarch64-unknown-linux-musl.linker="rust-lld"',
+      'aarch64-apple-darwin',
       '--package',
       'frog-cli',
       '--bin',
@@ -974,14 +996,18 @@ describe('Rust', () => {
     ])
 
     builds = []
-    vi.stubEnv('CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER', 'musl-gcc')
-    await build({
-      ...options,
-      host: 'linux-arm64-musl',
-      targets: ['linux-x64-musl-baseline'],
-    })
-    await build({ ...options, host: 'darwin-arm64', name: 'toad', targets: ['darwin-x64'] })
-    expect(builds.flat()).not.toContain('--config')
+    const mac = { ...options, host: 'darwin-arm64', name: 'toad' } as const
+    await build({ ...mac, targets: ['darwin-x64', 'linux-x64-musl-baseline'] })
+    expect(builds.map((args) => args[0])).toEqual(['build', 'zigbuild'])
+    await expect(
+      build({
+        ...mac,
+        execute: async (command, args, context) => {
+          if (command === 'cargo-zigbuild') throw new Error('ENOENT')
+          return execute(command, args, context)
+        },
+      }),
+    ).rejects.toThrow('cargo-zigbuild is required to build linux-arm64-glibc')
   })
 
   test('selects one of several programs', async () => {

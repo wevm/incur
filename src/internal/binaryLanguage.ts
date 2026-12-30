@@ -55,22 +55,17 @@ export type Project = {
   directory: string
   /** Resolved entry, shown in the result. */
   entry: string
-  /** Targets this computer can build, or `undefined` when it can build all of them. */
-  limit?(options: Project.LimitOptions): Project.Limit | undefined
   /** File that declares the name and version, shown in errors. */
   manifest?: string | undefined
   /** CLI name from the project. */
   name?: string | undefined
-  /** Checks the compiler and writes shared files to `options.staging` before the first target. */
+  /** Checks the compilers and writes shared files to `options.staging` before the first target. */
   prepare?(options: Project.PrepareOptions): Promise<void>
   /** GitHub repository from the project. */
   repository?: { url?: string | undefined } | string | undefined
   /** Every target the language supports, on any computer. */
   targets: Target[]
-  /**
-   * Whether programs update themselves with `Binary.github`, which finds only stable versions and
-   * expects every target in a release.
-   */
+  /** Whether programs update themselves with `Binary.github`, which finds only stable versions. */
   updates?: boolean | undefined
   /** CLI version from the project. */
   version?: string | undefined
@@ -89,39 +84,17 @@ export declare namespace Project {
   }
 
   /** Options for compiling one target. */
-  type CompileOptions = PrepareOptions & {
+  type CompileOptions = Omit<PrepareOptions, 'targets'> & {
     /** Ahead-of-time override. */
     aot?: boolean | undefined
     /** Absolute path of the executable to write. */
     file: string
-    /** Target of this computer. */
-    host?: Target | undefined
     /** CLI name. */
     name: string
     /** Target to compile. */
     target: Target
     /** CLI version. */
     version: string
-  }
-
-  /** The targets this computer can build, and what to do about the rest. */
-  type Limit = {
-    /** Added to the error, such as another option to use. */
-    alternative?: string | undefined
-    /** Whether a build without `--target` selects only these targets instead of failing. */
-    default?: boolean | undefined
-    /** Sentence that starts the error for any other target. */
-    reason: string
-    /** Targets this computer can build. */
-    targets: Target[]
-  }
-
-  /** Options for resolving the limit. */
-  type LimitOptions = {
-    /** Ahead-of-time override. */
-    aot?: boolean | undefined
-    /** Target of this computer. */
-    host?: Target | undefined
   }
 
   /** Options for preparing a build. */
@@ -132,8 +105,12 @@ export declare namespace Project {
     cwd: string
     /** Runs a command and returns its standard output. */
     execute: Language.Execute
+    /** Target of this computer. */
+    host?: Target | undefined
     /** Temporary directory shared by every target. */
     staging: string
+    /** Targets to compile. */
+    targets: Target[]
   }
 }
 
@@ -147,17 +124,31 @@ export const unixTargets: Target[] = [
   'linux-x64-musl-baseline',
 ]
 
-/** Limits a language whose compiler links only for the operating system it runs on. */
-export function sameSystem(
-  language: string,
-  targets: Target[],
-  host: Target | undefined,
-): Project.Limit {
-  const system = host?.split('-')[0]
-  return {
-    default: true,
-    reason: `${language} only builds for the operating system of this computer`,
-    targets: targets.filter((target) => target.split('-')[0] === system),
+/**
+ * Returns whether Zig links a target. Only a Mac has the libraries of macOS, and Zig carries those
+ * of every other combination.
+ */
+export function usesZig(target: Target, host: Target | undefined): boolean {
+  return !target.startsWith('darwin-') || !host?.startsWith('darwin-')
+}
+
+/** Fails when a tool does not run. `targets` are those that need it, when others do not. */
+export async function requireTool(
+  name: string,
+  [command, ...args]: [string, ...string[]],
+  options: { cwd: string; execute: Language.Execute; targets?: Target[] | undefined },
+): Promise<void> {
+  const { cwd, execute, targets } = options
+  if (targets?.length === 0) return
+  try {
+    await execute(command, args, { cwd })
+  } catch (error) {
+    throw new Error(
+      targets
+        ? `${name} is required to build ${targets.join(', ')} on this computer. Install ${name}, or select other targets with --target.`
+        : `${name} is required to build standalone binaries. Install ${name} and try again.`,
+      { cause: error },
+    )
   }
 }
 

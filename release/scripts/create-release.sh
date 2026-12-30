@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Creates a GitHub release with every file in a directory. A draft holds the files until the upload
-# is complete, so nobody sees a release without its programs.
+# Creates a GitHub release with every file. A draft holds the files until the upload is complete, so
+# nobody sees a release without its programs.
 set -euo pipefail
 
+: "${BINARY_NAME:?}"
+: "${BINARY_OUTPUT:?}"
 : "${EXPECTED_COMMIT:?}"
 : "${GH_TOKEN:?}"
 : "${GITHUB_REPOSITORY:?}"
-: "${RELEASE_DIRECTORY:?}"
 : "${RELEASE_TAG:?}"
 : "${VERSION:?}"
 
@@ -18,20 +19,8 @@ fail() {
   exit 1
 }
 
-cd "$RELEASE_DIRECTORY"
-assets=()
-while read -r _ asset; do assets+=("$asset"); done < SHA256SUMS
-if [[ "${#assets[@]}" -eq 0 ]]; then fail 'SHA256SUMS lists no release asset.'; fi
-assets+=(SHA256SUMS install.sh)
-for file in "${assets[@]}"; do
-  if [[ "$file" == */* || ! -f "$file" || ! -s "$file" || -L "$file" ]]; then
-    fail "Release asset is not a regular file: ${file}."
-  fi
-done
-if [[ "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -ne "${#assets[@]}" ]]; then
-  fail 'The release directory holds a file that SHA256SUMS does not list.'
-fi
-sha256sum --check --strict SHA256SUMS
+# verify-assets.sh has checked that these are all the files of the release.
+assets=("$BINARY_OUTPUT/$BINARY_NAME"-*.gz "$BINARY_OUTPUT"/{SHA256SUMS,install.sh})
 
 # Another run may have released the tag since the plan.
 bash "$scripts/check-tag.sh" "$RELEASE_TAG" "$EXPECTED_COMMIT"

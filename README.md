@@ -1067,7 +1067,7 @@ incur build ./src/bin.ts --installer
 
 The default build creates unsigned binaries for every supported platform. Add `--installer` to include shell installation scripts.
 
-For a TypeScript CLI, copy this workflow to `.github/workflows/binary-release.yml` to prepare a release and upload its unsigned binaries:
+Copy this workflow to `.github/workflows/binary-release.yml` to build, test, and release the binaries. It is the same for every language:
 
 ```yaml
 name: Binary Release
@@ -1088,24 +1088,7 @@ jobs:
         uses: wevm/incur/release@v1
 ```
 
-For a CLI in Blood, Python, Rust, or Zig, copy this workflow to the same file. It builds and tests each platform, and creates the release itself:
-
-```yaml
-name: Binary Release
-
-on:
-  workflow_dispatch:
-
-jobs:
-  release:
-    permissions:
-      contents: write
-    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
-    with:
-      language: rust # or blood, python, zig
-```
-
-A Blood CLI also needs `entry: app.main` and `version_file: src/version.blood`. The [guide](./docs/binaries.md#release-workflow-for-other-languages) lists every input, such as a release for each push.
+A TypeScript CLI gets the binaries in its latest GitHub release. For a CLI in Blood, Python, Rust, or Zig, the action creates the release of the current version, or does nothing when it exists. The [guide](./docs/binaries.md#release-action) lists every input, such as a release for each push.
 
 After the release is published, users can install without a package manager:
 

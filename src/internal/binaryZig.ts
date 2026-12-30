@@ -2,10 +2,10 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 
 import type { Target } from './binaryBuild.js'
-import { type Language, manifestDirectory, unixTargets } from './binaryLanguage.js'
+import { type Language, manifestDirectory, requireTool, unixTargets } from './binaryLanguage.js'
 
 /** Zig targets by canonical target. Static Linux programs run with glibc and with musl. */
-const zigTargets: Partial<Record<Target, string>> = {
+export const zigTargets: Partial<Record<Target, string>> = {
   'darwin-arm64': 'aarch64-macos',
   'darwin-x64': 'x86_64-macos',
   'linux-arm64-glibc': 'aarch64-linux-musl',
@@ -32,14 +32,7 @@ export const zig: Language = {
       version: manifest.match(/^\s*\.version = "([^"]+)",/m)?.[1],
       versionHint: 'Zig cannot embed a version, so set the one in the source to match.',
       async prepare({ execute }) {
-        try {
-          await execute('zig', ['version'], { cwd: directory })
-        } catch (error) {
-          throw new Error(
-            'Zig is required to build standalone binaries. Install Zig and try again.',
-            { cause: error },
-          )
-        }
+        await requireTool('Zig', ['zig', 'version'], { cwd: directory, execute })
       },
       async compile({ execute, file, name, staging, target }) {
         const prefix = path.join(staging, 'zig', target)

@@ -259,26 +259,9 @@ jobs:
         with:
           bun-version: 1.5.0
 
-      - name: Set up Blood
-        if: matrix.language == 'blood'
-        run: bash release/scripts/setup-blood.sh langs/blood
-
-      - name: Set up static Linux builds
-        if: matrix.language == 'blood' && runner.os == 'Linux'
-        run: bash release/scripts/setup-blood-linux.sh
-
-      - name: Install uv
-        if: matrix.language == 'python'
-        run: curl -LsSf https://astral.sh/uv/0.12.9/install.sh | sh
-
-      - name: Set up Rust
-        if: matrix.language == 'rust'
-        run: bash ../../../release/scripts/setup-rust.sh
-        working-directory: langs/_binaries/rust
-
-      - name: Set up Zig
-        if: matrix.language == 'zig'
-        run: bash release/scripts/setup-zig.sh langs/_binaries/zig/build.zig.zon
+      - name: Set up compiler
+        if: matrix.language != 'typescript'
+        run: bash release/scripts/setup-compiler.sh ${{ matrix.language }} langs/_binaries/${{ matrix.language }}
 
       - name: Compare with the TypeScript reference
         env:
@@ -286,7 +269,52 @@ jobs:
           SCIENCE_AUTH_API_GITHUB_COM_BEARER: ${{ matrix.language == 'python' && github.token || '' }}
         run: >-
           node --import tsx langs/_binaries/compare.ts ${{ matrix.language }}
-          ${{ runner.os == 'Linux' && '--alpine' || '' }}
+          --output "$RUNNER_TEMP/release" ${{ runner.os == 'Linux' && '--alpine' || '' }}
+
+      - name: Upload release files
+        if: runner.os == 'Linux' && matrix.language != 'typescript'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance-${{ matrix.language }}
+          path: |
+            ${{ runner.temp }}/release/*.gz
+            ${{ runner.temp }}/release/SHA256SUMS
+            ${{ runner.temp }}/release/install.sh
+          retention-days: 1
+
+  # Installs and runs the release files from the Linux jobs on the computers they are for.
+  conformance-run:
+    name: Binary Conformance (built on Linux, ${{ matrix.os }})
+    needs: conformance
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04-arm]
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+
+      - name: Set up Bun
+        uses: wevm/actions/vendor/oven-sh/setup-bun/v2.2.0@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac
+        with:
+          bun-version: 1.5.0
+
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: releases
+          pattern: conformance-*
+
+      - name: Compare with the TypeScript reference
+        run: |
+          for language in blood python rust zig; do
+            node --import tsx langs/_binaries/compare.ts "$language" --release "releases/conformance-$language"
+          done
 
   # The Linux jobs cannot launch Windows `.cmd` package-manager scripts, so this job runs only the
   # Windows-specific tests of each language against real `.cmd` scripts.

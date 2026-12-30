@@ -134,33 +134,10 @@ describe('generate', () => {
     )
   })
 
-  test('refuses targets that the release does not hold', () => {
+  test('leaves out the PowerShell installer without Windows programs', () => {
     const options = { name: 'frog', repository: 'wevm/frog', tag: 'v1.2.3', version: '1.2.3' }
-    const all = generate(options)
-    const unix = [
-      'darwin-arm64',
-      'darwin-x64',
-      'linux-arm64-glibc',
-      'linux-x64-glibc-baseline',
-      'linux-arm64-musl',
-      'linux-x64-musl-baseline',
-    ] as const
-
-    expect(generate({ ...options, targets: [...unix] })).toEqual({ shell: all.shell })
-    expect(
-      generate({ ...options, targets: [...unix, 'windows-arm64', 'windows-x64-baseline'] }),
-    ).toEqual(all)
-
-    const some = generate({
-      ...options,
-      targets: ['darwin-arm64', 'linux-x64-musl-baseline', 'windows-arm64'],
-    })
-    expect(some.shell).toContain('  darwin-arm64|linux-x64-musl-baseline) ;;')
-    expect(some.shell).toContain('*) fail "$name $version has no program for $target" ;;')
-    expect(some.powershell).toContain("if ('windows-arm64' -notcontains $target) {")
-    expect(generate({ ...options, targets: ['windows-arm64'] }).shell).toContain(
-      'case "$target" in\n  *) fail "$name $version has no program for $target" ;;\nesac',
-    )
+    const { shell } = generate(options)
+    expect(generate({ ...options, windows: false })).toEqual({ shell })
   })
 
   test('detects Darwin, glibc Linux, and musl Linux assets before installing', async () => {

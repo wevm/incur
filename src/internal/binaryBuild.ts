@@ -43,23 +43,17 @@ export async function build(options: build.Options): Promise<build.Result> {
   const output = options.output
     ? path.resolve(cwd, options.output)
     : path.join(project.directory, 'dist', 'binaries')
-  const prebuilt = options.prebuilt ? path.resolve(cwd, options.prebuilt) : undefined
   const host = 'host' in options ? options.host : hostTarget()
   const { aot } = options
   if (aot !== undefined && !project.aot)
     throw new Error('--aot and --no-aot apply only to TypeScript and JavaScript CLIs.')
-  const limit = project.limit?.({ aot, host })
-  const requested = normalizeTargets(options.targets, project.targets)
-  const selected = requested ?? (limit?.default && !prebuilt ? limit.targets : project.targets)
-  const compiled = await withoutPrebuilt(selected, name, prebuilt)
-  if (limit) {
-    const rest = compiled.filter((target) => !limit.targets.includes(target))
-    if (rest.length > 0 || selected.length === 0)
-      throw new Error(
-        `${limit.reason} (${host ?? 'unsupported platform'}). Build ${(rest.length > 0 ? rest : project.targets).join(', ')} on ${rest.length === 1 ? 'its' : 'their'} own platform${limit.alternative ? `, or ${limit.alternative}` : ''}.`,
-      )
-  }
-  if (options.installer && project.updates && selected.length !== project.targets.length)
+  const selected = normalizeTargets(options.targets, project.targets)
+  const foreign = aot ? selected.filter((target) => target !== host) : []
+  if (foreign.length > 0)
+    throw new Error(
+      `Ahead-of-time compilation only builds for this computer (${host ?? 'unsupported platform'}). Build ${foreign.join(', ')} on ${foreign.length === 1 ? 'its' : 'their'} own platform, or pass --no-aot.`,
+    )
+  if (options.installer && selected.length !== project.targets.length)
     throw new Error('Installers require the full target matrix. Omit --target with --installer.')
   const repository = options.installer
     ? normalizeRepository(options.repository ?? project.repository)
@@ -74,8 +68,8 @@ export async function build(options: build.Options): Promise<build.Result> {
         repository,
         suffix: !project.updates,
         tag: options.tag ?? `v${version}`,
-        targets: selected,
         version,
+        windows: selected.some(isWindows),
       }
     : undefined
   if (installer) BinaryInstaller.generate(installer)
@@ -85,23 +79,19 @@ export async function build(options: build.Options): Promise<build.Result> {
   const staging = await fsPromises.mkdtemp(path.join(path.dirname(output), '.incur-build-'))
 
   try {
-    const context = { bun: options.bun ?? 'bun', cwd, execute, staging }
-    if (compiled.length > 0) await project.prepare?.(context)
+    const context = { bun: options.bun ?? 'bun', cwd, execute, host, staging }
+    await project.prepare?.({ ...context, targets: selected })
     const artifacts: build.Artifact[] = []
     for (const target of selected) {
       const executableName = `${name}-${target}${isWindows(target) ? '.exe' : ''}`
       const executable = path.join(staging, executableName)
       const asset = `${executable}.gz`
       const result = await (async () => {
-        // Another computer built this program.
-        if (!compiled.includes(target))
-          return fsPromises.copyFile(path.join(prebuilt!, executableName), executable)
         try {
           return await project.compile({
             ...context,
             aot,
             file: executable,
-            host,
             name,
             target,
             version,
@@ -197,21 +187,6 @@ async function detect(options: Language.DetectOptions): Promise<Project> {
   return resolve(options)
 }
 
-/** Returns the targets that need compiling because `directory` does not hold their programs. */
-async function withoutPrebuilt(
-  selected: Target[],
-  name: string,
-  directory: string | undefined,
-): Promise<Target[]> {
-  if (!directory) return selected
-  const files = await fsPromises.readdir(directory).catch((error: unknown) => {
-    throw new Error(`Could not read prebuilt programs: ${directory}`, { cause: error })
-  })
-  return selected.filter(
-    (target) => !files.includes(`${name}-${target}${isWindows(target) ? '.exe' : ''}`),
-  )
-}
-
 /** Returns whether a target is an `.exe`. */
 function isWindows(target: Target): boolean {
   return target.startsWith('windows-')
@@ -253,25 +228,17 @@ export declare namespace build {
     execute?: Execute | undefined
     /** Target of the build computer, used by tests. Defaults to the detected target. */
     host?: Target | undefined
-    /** Generate release-pinned installers for the selected targets. */
+    /** Generate release-pinned installers. Requires every target. */
     installer?: boolean | undefined
     /** CLI name override. */
     name?: string | undefined
     /** Output directory, relative to `cwd` by default. */
     output?: string | undefined
-    /**
-     * Directory of programs named `<name>-<target>` that other computers built. They are packaged
-     * instead of compiled.
-     */
-    prebuilt?: string | undefined
     /** Public GitHub repository used by generated installers. */
     repository?: string | undefined
     /** Exact GitHub release tag used by generated installers. */
     tag?: string | undefined
-    /**
-     * Canonical targets to build. Defaults to every target of the language, or to those this
-     * computer can build when its compiler links only for one operating system.
-     */
+    /** Canonical targets to build. Defaults to every target of the language. */
     targets?: string[] | undefined
     /** CLI version override. */
     version?: string | undefined
@@ -344,9 +311,8 @@ function normalizeRepository(
   return repository
 }
 
-/** Returns the selected targets, or `undefined` when the caller selects none. */
-function normalizeTargets(values: string[] | undefined, supported: Target[]): Target[] | undefined {
-  if (!values?.length) return undefined
+function normalizeTargets(values: string[] | undefined, supported: Target[]): Target[] {
+  if (!values?.length) return supported
   const selected = [
     ...new Set(values.flatMap((value) => value.split(',').map((item) => item.trim()))),
   ]

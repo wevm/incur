@@ -68,24 +68,16 @@ pnpm exec incur build ./src/bin.ts \
 
 If one target fails, Incur fails the command.
 
-To package programs that another computer built, pass their directory with
-`--prebuilt`. Incur looks there for `<name>-<target>`, and compiles only the
-targets that are missing:
-
-```sh
-pnpm exec incur build ./src/bin.ts --installer --prebuilt ./programs
-```
-
 ## Other languages
 
 `incur build` detects the language from the entry:
 
-| Language | Entry                                         | Compiler |
-| -------- | --------------------------------------------- | -------- |
-| Blood    | The main function of the CLI, like `app.main` | `blood`  |
-| Python   | The directory of `pyproject.toml`             | `uv`     |
-| Rust     | The directory of `Cargo.toml`                 | `cargo`  |
-| Zig      | The directory of `build.zig`                  | `zig`    |
+| Language | Entry                                         | Compiler                         |
+| -------- | --------------------------------------------- | -------------------------------- |
+| Blood    | The main function of the CLI, like `app.main` | `blood`, `zig`                   |
+| Python   | The directory of `pyproject.toml`             | `uv`                             |
+| Rust     | The directory of `Cargo.toml`                 | `cargo`, `cargo-zigbuild`, `zig` |
+| Zig      | The directory of `build.zig`                  | `zig`                            |
 
 ```sh
 incur build app.main --version 1.2.3   # Blood
@@ -102,25 +94,22 @@ These compilers cannot embed a version. The program must already report the
 version that you pass with `--version`. Incur runs the program of the build
 computer and fails if it reports another version.
 
-An installer does not require every target. It contains the targets of the
-build, and reports an error on any other computer. A version can have a suffix,
-such as `1.2.3-20261230055553`.
+A version can have a suffix, such as `1.2.3-20261230055553`.
+
+Blood, Python, Rust, and Zig build every target on Linux and macOS.
 
 `--aot`, `--no-aot`, and [`Binary.github`](#updates-from-github) apply only to
 TypeScript and JavaScript CLIs.
 
 ### Blood
 
-Incur builds with `--release --opt s --lto thin`. The default targets are those of
-the operating system of the build computer, because Blood links macOS programs
-only on macOS. Run `incur build` on each system and join the results with
-`--prebuilt`, or use the [release workflow](#release-workflow-for-other-languages).
+Incur builds with `--release --opt s --lto thin`. It uses [Zig](https://ziglang.org/download/) as the
+C compiler and linker, because Zig includes the system libraries of macOS and Linux. The build
+computer needs no other compiler and no macOS SDK. On macOS, Xcode's tools build the macOS
+executables, and only the Linux executables need Zig.
 
-Linux builds need `lld` and the development files of musl, such as Debian's
-`musl-dev`, for each architecture. Set `BLOOD_MUSL_SYSROOT` if they are not in the
-default directory. An ARM64 build on x64 also needs the GCC runtime for ARM64.
-[`setup-blood-linux.sh`](../release/scripts/setup-blood-linux.sh) prepares an
-Ubuntu computer.
+macOS executables from Linux do not have link-time optimization, so they can be slightly larger.
+They have the ad-hoc signature that Apple silicon requires.
 
 Blood builds for CPUs with AVX2 by default. Incur sets `BLOOD_CPU=generic`, because
 the asset names promise baseline CPUs. Set `BLOOD_CPU` to override it. macOS
@@ -140,7 +129,7 @@ The project must have a program in `[project.scripts]`. Select one with `--name`
 there are several. Incur uses the versions in `uv.lock` if the project has one, and
 the Python version in `.python-version`, or Python 3.13.
 
-Python builds every target on any computer. For each target, `uv` selects the wheels
+For each target, `uv` selects the wheels
 for that platform. The build fails if a dependency with native code has no wheel
 for a target. Omit that target, or use a version that has one.
 
@@ -160,15 +149,17 @@ Incur runs `cargo build --release`. The name, version, and repository come from
 `Cargo.toml`. If the project has several programs, select one with `--name`.
 Otherwise, Incur uses `default-run`.
 
-The default targets are those of the operating system of the build computer. Add
-them with `rustup target add`:
+Install the targets with `rustup target add`:
 
 - Linux: `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl`
 - macOS: `aarch64-apple-darwin` and `x86_64-apple-darwin`
 
-Linux executables link with `rust-lld`, which comes with Rust. To use another
-linker, set Cargo's `CARGO_TARGET_<TRIPLE>_LINKER`. A dependency that compiles C code also
-needs a C compiler for each target.
+Incur links with [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and Zig, which also
+compile the C code of dependencies. On macOS, only the Linux executables need them.
+
+A dependency that uses a macOS framework, such as CoreFoundation, needs the macOS SDK. A build on
+Linux fails with `unable to find system framework`. Set `SDKROOT` to an SDK, or build on macOS.
+macOS executables need macOS 11 or later. Set `MACOSX_DEPLOYMENT_TARGET` to change this.
 
 ### Zig
 
@@ -176,8 +167,6 @@ Incur runs `zig build --release=safe` with `-Dtarget`, so `build.zig` must use
 `standardTargetOptions` and `standardOptimizeOption`. It must install a program
 with the name of the CLI. The name and the version come from `build.zig.zon`.
 Set `.strip = true` in `build.zig` to leave out debug information.
-
-Zig builds every target on any computer.
 
 ## Ahead-of-time compilation
 
@@ -428,6 +417,23 @@ jobs:
         uses: wevm/incur/release@v1
 ```
 
+The workflow is the same for every language. The action detects the language from
+`entry`, or from the files in the root directory: `src/bin.ts`, `workspace.blood`,
+`pyproject.toml`, `Cargo.toml`, or `build.zig`.
+
+### Which release gets the files
+
+A release gets its files once, and no existing file or release ever changes:
+
+- If you set `release_tag`, the action adds the files to that release.
+- Without it, a TypeScript CLI uses the latest published release, because the package
+  manager publishes the version first.
+- Without it, the action creates the release for other languages. It uploads every file
+  to a draft, and then publishes the draft. If the version already has a release, the
+  action does nothing.
+
+### TypeScript CLIs
+
 The action uses these defaults:
 
 - The entry point is `./src/bin.ts`.
@@ -440,7 +446,9 @@ triggering commit and resolves the latest published release. It verifies that
 the release tag identifies that package version, then checks out the tagged
 commit, installs dependencies, and builds the executables.
 
-The job gives `contents: write` to all steps. Composite action steps share the
+### Permissions
+
+The job gives `contents: write` to all steps, also to those that run code of the project. Composite action steps share the
 job permissions. Use only trusted source and lockfiles.
 
 `persist-credentials: false` prevents checkout from storing credentials in the
@@ -449,7 +457,9 @@ worktree. This setting does not restrict permissions for later steps.
 Run the action from a trusted push or manual workflow. The action rejects pull
 request merge refs.
 
-The action:
+### Steps
+
+For a TypeScript CLI, the action:
 
 1. Requires a public repository and a stable package version.
 2. Resolves the latest mutable published release for that package version.
@@ -476,11 +486,26 @@ release that Changesets published, including workspace releases tagged
 A published release is visible before its binaries are ready. A failed build can
 leave the release incomplete. Immutable releases cannot accept new assets.
 
+For other languages, the action:
+
+1. Refuses pull requests, private repositories, and a tag of another commit.
+2. Reads the version from `version_file`.
+3. Installs the compiler, and Zig if the compiler needs it.
+4. Builds the six macOS and Linux executables on Linux.
+5. Does the same checks and tests as steps 6 to 9 above, without Windows.
+6. Creates the release with the `.gz` release assets, `SHA256SUMS`, and `install.sh`. The
+   release with the highest version becomes the latest release.
+
+### Inputs
+
 Use these inputs only when you must override a default:
 
-- Use `entry` for a different entry point.
+- Use `entry` for a different entry point. The default for other languages is `app.main`
+  for Blood, and the root directory for the rest.
+- Use `language` if the action finds several languages.
 - Use `name` for a different executable and asset name.
-- Use `release_tag` to select an existing release instead of the latest published release.
+- Use `release_tag` to select an existing release.
+- Set `publish` to `false` to build and test without changing a release.
 - Use `package_manager` if Incur cannot detect the package manager.
 - Use `pnpm_version` if `package.json` does not specify the pnpm version.
 - Use `bun_version` to select the compiler version.
@@ -490,76 +515,23 @@ A composite action cannot set workflow concurrency. If release jobs can overlap,
 set concurrency in the caller workflow. This example runs one binary release at
 a time.
 
-## Release workflow for other languages
+These inputs are only for languages other than TypeScript:
 
-One computer cannot always build every executable, so CLIs in
-[other languages](#other-languages) use a reusable workflow instead of the
-action. Copy this workflow to `.github/workflows/release.yml`:
+- `version_file`: the file that declares the version on one line, such as
+  `version = "1.2.3"` or `pub const VERSION: str = "1.2.3"`. The default is the manifest of the
+  language, or `src/version.blood`. The program must report this version. If the manifest
+  and the source both declare it, name the source file.
+- `tag_prefix`: what precedes the version in the tag. Use `v`, the default, or `<package>@`.
+- `timestamp`: set it to `true` to append the UTC time of the push to the version. Every push
+  is then a release, such as `1.2.3-20261230055553`. The build writes this version to
+  `version_file`. Python package metadata changes such a version, so a Python CLI must read
+  it from a constant in `version_file`.
 
-```yaml
-name: Release
-
-on:
-  push:
-    branches: [main]
-
-jobs:
-  release:
-    permissions:
-      contents: write
-    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
-    with:
-      entry: app.main
-      language: blood
-      version_file: src/version.blood
-```
-
-`entry` defaults to the root directory of the project, and `version_file` to
-the manifest of the language: `pyproject.toml`, `Cargo.toml`, or `build.zig.zon`. A
-Blood CLI needs both inputs.
-
-Each run reads the version from `version_file`. If the version has no release, the
-workflow builds the CLI and creates the release and its tag. Otherwise, it does
-nothing. The workflow needs no `package.json` in the project.
-
-`version_file` declares a stable version on one line, such as
-`pub const VERSION: str = "1.2.3"` or `version = "1.2.3"`. The program must report the
-version from this file. If the manifest and the source both declare it, name the
-source file.
-
-The workflow:
-
-1. Refuses pull requests, private repositories, and a tag of another commit.
-2. Builds the macOS executables on macOS if the compiler requires it, and the
-   others on Linux.
-3. Creates the `.gz` release assets, `SHA256SUMS`, and `install.sh`.
-4. Installs and runs the program on macOS and Linux, ARM64 and x64, and in Alpine.
-   The installer must also refuse a damaged download.
-5. Creates a draft release, uploads every file, and then publishes it. A visible
-   release is always complete, and an existing release never changes.
-
-Only the last job can write to the repository. It does not run code of the
-project. The release with the highest version becomes the latest release.
-
-These inputs are optional:
-
-- `name`: a different executable and asset name.
-- `publish`: set it to `false` to build and test without a release.
-- `smoke_command`: one safe argument to pass to each tested executable.
-- `tag_prefix`: what precedes the version in the tag. Use `v`, the default, or
-  `<package>@`.
-- `timestamp`: set it to `true` to append the UTC time of the push to the version.
-  Every push is then a release, such as `1.2.3-20261230055553`. The build writes
-  this version to `version_file`. Python package metadata changes such a version, so
-  a Python CLI must read it from a constant in `version_file`.
-
-To release only after another workflow passes, use `workflow_run`. The release
-workflow skips runs that failed or that did not start from a push to the
-repository:
+This example releases every push to `main` after another workflow passes. The action skips
+runs that failed or that did not start from a push to the repository:
 
 ```yaml
 on:
-  workflow_dispatch:
   workflow_run:
     branches: [main]
     types: [completed]
@@ -567,22 +539,19 @@ on:
 
 jobs:
   release:
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
-    with:
-      entry: app.main
-      language: blood
-      # A manual run only builds and tests.
-      publish: ${{ github.event_name != 'workflow_dispatch' }}
-      tag_prefix: cli@
-      timestamp: true
-      version_file: src/version.blood
+    steps:
+      - uses: wevm/incur/release@v1
+        with:
+          tag_prefix: cli@
+          timestamp: true
 ```
 
 ### Unsigned executables
 
-`incur build`, the release action, and the release workflow create unsigned executables. Unsigned macOS
+`incur build` and the release action create executables without a developer signature. Such macOS
 executables can trigger Gatekeeper warnings. Unsigned Windows executables can
 trigger a SmartScreen warning or an enterprise-policy block. Use a separate
 release process for each operating system that requires signed executables.
@@ -591,8 +560,7 @@ release process for each operating system that requires signed executables.
 
 Standalone executable support does not include:
 
-- Private-repository authentication for `Binary.github`, the release action, or the
-  release workflow.
+- Private-repository authentication for `Binary.github` or the release action.
 - Prerelease or named update channels. `Binary.github` ignores versions with a
   suffix.
 - Packages for Homebrew, Scoop, Winget, or other package managers.

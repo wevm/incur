@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 
 import type { Target } from './binaryBuild.js'
-import { type Language, manifestDirectory, unixTargets } from './binaryLanguage.js'
+import { type Language, manifestDirectory, requireTool, unixTargets } from './binaryLanguage.js'
 
 /** Platform names by canonical target: of wheels in uv, and of interpreters in pex. */
 const pythonTargets: Partial<Record<Target, { pex: string; uv: string }>> = {
@@ -43,13 +43,7 @@ export const python: Language = {
     const manifest = path.join(directory, 'pyproject.toml')
     const uv = (args: string[], target?: Target) =>
       options.execute('uv', args, { cwd: directory, target })
-    try {
-      await uv(['--version'])
-    } catch (error) {
-      throw new Error('uv is required to build standalone binaries. Install uv and try again.', {
-        cause: error,
-      })
-    }
+    await requireTool('uv', ['uv', '--version'], { cwd: directory, execute: options.execute })
     const metadata = JSON.parse(
       (await uv(['run', '--no-project', '--python', defaultPython, 'python', '-c', readProject])) ||
         '{}',

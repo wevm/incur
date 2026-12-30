@@ -3,7 +3,7 @@ import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import type { Target } from './binaryBuild.js'
-import type { Language, Project } from './binaryLanguage.js'
+import { type Language, type Project, requireTool } from './binaryLanguage.js'
 import { discover as discoverFsCommands, manifestKey } from './fsCommands.js'
 
 /** Bun compile targets by canonical target. */
@@ -49,25 +49,8 @@ export async function resolve(options: Language.DetectOptions): Promise<Project>
     targets: Object.keys(bunTargets) as Target[],
     updates: true,
     version: metadata?.value.version,
-    limit({ aot, host }) {
-      if (!aot) return undefined
-      return {
-        alternative: 'pass --no-aot',
-        reason: 'Ahead-of-time compilation only builds for this computer',
-        targets: host ? [host] : [],
-      }
-    },
     async prepare({ bun, cwd, execute, staging }) {
-      try {
-        await execute(bun, ['--version'], { cwd })
-      } catch (error) {
-        throw new Error(
-          'Bun is required to build standalone binaries. Install Bun and try again.',
-          {
-            cause: error,
-          },
-        )
-      }
+      await requireTool('Bun', [bun, '--version'], { cwd, execute })
       entry = await writeEntry(resolved.entry, staging)
     },
     async compile({ aot, bun, cwd, execute, file, host, name, target, version }) {
