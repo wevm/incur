@@ -147,6 +147,7 @@ for arg do
     -L"$BLOOD_MUSL_SYSROOT"* | -F/System/* | -F/Library/*) ;;
     # Zig does not have these options, or sets them itself.
     -Wl,--no-dependent-libraries | -Wl,--icf=* | -Wl,-mllvm,* | -Wl,-z,*) ;;
+    -Wl,--no-warn-symbol-ordering) ;;
     -Wl,--push-state | -Wl,--pop-state | -Wl,-dead_strip | -Wl,-x) ;;
     *) set -- "$@" "$arg" ;;
   esac

@@ -186,11 +186,7 @@ jobs:
       - name: Install Blood
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-dev
-          curl -fsSLo /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
-          mkdir "$HOME/blood"
-          tar xzf /tmp/blood.tar.gz -C "$HOME/blood"
-          echo "$HOME/blood" >> "$GITHUB_PATH"
+          bash ../../release/scripts/setup-compiler.sh blood .
 
       - name: Check and lint
         run: blood check && blood lint

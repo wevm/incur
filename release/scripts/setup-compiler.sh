@@ -52,8 +52,14 @@ case "$language" in
       Linux-x86_64) host='linux-x86_64' ;;
       *) fail "Blood does not support this computer: $system $arch." ;;
     esac
+    # A project can name a release of a fork, such as wevm/blood@dev-wevm-5891e78d5600.
+    release="anomalyco/blood@v$version"
+    if [[ -f .blood-release ]]; then release="$(< .blood-release)"; fi
+    if [[ ! "$release" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$ ]]; then
+      fail '.blood-release does not name one release, such as owner/repository@tag.'
+    fi
     archive="blood-$version-$host.tar.gz"
-    url="https://github.com/anomalyco/blood/releases/download/v$version"
+    url="https://github.com/${release%@*}/releases/download/${release#*@}"
     checksum="$(curl -fsSL --retry 3 "$url/SHA256SUMS.txt" |
       awk -v name="$archive" '{ sub(/^\*/, "", $2) } $2 == name { print $1 }')"
     install blood "$url/$archive" "$checksum"
