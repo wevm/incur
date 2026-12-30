@@ -115,6 +115,11 @@ Blood builds for CPUs with AVX2 by default. Incur sets `BLOOD_CPU=generic`, beca
 the asset names promise baseline CPUs. Set `BLOOD_CPU` to override it. macOS
 executables need macOS 15 or later.
 
+The [release action](#release-action) installs the Blood release that `toolchain` names in the
+manifest. To build with a fork, name one of its releases in a file `.blood-release` beside the
+manifest, such as `wevm/blood@dev-wevm-5891e78d5600`. The release must have the archives and
+`SHA256SUMS.txt` of a Blood release of the same version.
+
 ### Python
 
 Each executable contains a Python interpreter, the CLI, and its dependencies.

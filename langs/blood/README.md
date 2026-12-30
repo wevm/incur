@@ -345,7 +345,7 @@ blood build app.main --release --opt s --lto thin --target x86_64-unknown-linux-
 
 This needs musl's development files, such as Debian's `musl-dev`. Use `aarch64-unknown-linux-musl` for ARM64. On macOS, leave out `--target`. `--opt s` makes the binary about a quarter smaller, and the npm example runs as fast with it.
 
-The [wevm fork of Blood](https://github.com/wevm/blood) builds CLIs that print their first output about 10% sooner, exit about 20% sooner, and use a quarter to a half less memory. It places the functions in incur's `startup.order` next to each other, which the released compiler ignores. Build the fork with its `tools/build-wevm-toolchain.sh`.
+The [wevm fork of Blood](https://github.com/wevm/blood) builds CLIs that print their first output about 10% sooner, exit about 20% sooner, and use a quarter to a half less memory. It places the functions in incur's `startup.order` next to each other, which the released compiler ignores. Download it from the fork's [releases](https://github.com/wevm/blood/releases). The release action installs it when a file `.blood-release` [names one](https://github.com/wevm/incur/blob/main/docs/binaries.md#blood).
 
 ## Examples
 
