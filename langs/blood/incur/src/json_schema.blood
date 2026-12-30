@@ -214,12 +214,12 @@ priv fn convert_named(object: incur.Object, name: str) -> Schema {
         })),
         "integer" => {
             // Bounds outside the safe integers never apply, because Zod's own are tighter.
-            let given = bounds(object, "minimum", "maximum")
+            let given = number_bounds(object)
             if (given.min ?? 0.0) <= -incur.js.MAX_SAFE_INTEGER { given.min = .None }
             if (given.max ?? 0.0) >= incur.js.MAX_SAFE_INTEGER { given.max = .None }
             node(incur.Type.new(.Integer(given)))
         }
-        "number" => node(incur.Type.new(.Number(bounds(object, "minimum", "maximum")))),
+        "number" => node(incur.Type.new(.Number(number_bounds(object)))),
         "boolean" => node(incur.Type.boolean()),
         "null" => node(incur.Type.new(.Nil)),
         "object" => convert_object(object),
@@ -233,6 +233,15 @@ priv fn convert_named(object: incur.Object, name: str) -> Schema {
 }
 
 priv fn bounds(object: incur.Object, min: str, max: str) -> incur.Bounds { incur.Bounds { min: number_at(object, min), max: number_at(object, max) } }
+
+/// Reads the bounds of a number. An exclusive bound of `true` makes the inclusive one exclusive, as
+/// in JSON Schema draft 4.
+priv fn number_bounds(object: incur.Object) -> incur.Bounds {
+    let given = bounds(object, "minimum", "maximum")
+    let above = if object.get_view("exclusiveMinimum") is .Some(.Bool(true)) { given.min } else { number_at(object, "exclusiveMinimum") }
+    let below = if object.get_view("exclusiveMaximum") is .Some(.Bool(true)) { given.max } else { number_at(object, "exclusiveMaximum") }
+    incur.Bounds { above, below, ..given }
+}
 
 priv fn number_at(object: incur.Object, key: str) -> Option<f64> { if object.get_view(key) is .Some(value) { value.as_f64() } else { .None } }
 
