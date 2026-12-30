@@ -28,8 +28,8 @@ pub struct Type {
     /// Whether `.optional()` wraps the default, so JSON Schema and help still report the field as
     /// optional.
     pub optional_outer: bool = false
-    /// Whether an object keeps unknown keys, as `.passthrough()` does.
-    pub passthrough: bool = false
+    /// What an object does with keys it does not declare.
+    pub unknown_keys: UnknownKeys = UnknownKeys.Strip
     /// The JSON Schema to emit instead of the derived one, which schemas converted from JSON
     /// Schema carry to reproduce Zod's output.
     pub emitted: Option<Box<Emitted>> = .None
@@ -37,6 +37,18 @@ pub struct Type {
     pub header: Option<str> = .None
     /// Always empty: what `Type.fields` lends for a schema that is not an object.
     pub none: Vec<Field> = []
+}
+
+/// What an object does with keys it does not declare.
+pub enum UnknownKeys {
+    /// Leaves them out of the result.
+    Strip
+    /// Keeps them, as `.passthrough()` does.
+    Keep
+    /// Rejects them, as `z.strictObject` does.
+    Reject
+    /// Keeps the ones that match a schema and rejects the others, as `.catchall()` does.
+    Match(Box<Type>)
 }
 
 /// An inclusive integer range.
@@ -272,7 +284,7 @@ pub fn Type.json_schema(ty: Type, side: Side = .Output) -> Value {
             }
             out.put("properties", .Object(properties))
             if !required.is_empty() { out.put("required", .Array(required)) }
-            if ty.passthrough {
+            if ty.unknown_keys is .Keep {
                 out.put("additionalProperties", Value.empty_object())
             } else if side == .Output {
                 out.put("additionalProperties", .Bool(false))
@@ -362,6 +374,8 @@ pub enum Issue.Kind {
     TooBig { bound: Value, origin: str }
     /// The value is under a minimum.
     TooSmall { bound: Value, origin: str }
+    /// An object holds keys its schema refuses.
+    UnrecognizedKeys(Vec<Value>)
 }
 
 /// Returns the Zod issue code.
@@ -373,6 +387,7 @@ pub fn Issue.code(issue: Issue) -> str {
         .InvalidUnion(_) => "invalid_union",
         .TooBig { .. } => "too_big",
         .TooSmall { .. } => "too_small",
+        .UnrecognizedKeys(_) => "unrecognized_keys",
     }
 }
 
@@ -405,6 +420,10 @@ pub fn Issue.to_value(issue: Issue) -> Value {
         }
         .TooBig { bound, origin } => put_bound_issue(mut out, code, "maximum", bound, origin),
         .TooSmall { bound, origin } => put_bound_issue(mut out, code, "minimum", bound, origin),
+        .UnrecognizedKeys(keys) => {
+            out.put_str("code", code)
+            out.put("keys", .Array(keys.clone()))
+        }
     }
     out.put("path", .Array(issue.path.clone()))
     out.put_str("message", issue.message)
@@ -534,10 +553,23 @@ priv fn Validator.parse_present(mut v: Validator, ty: Type, value: Value) -> Opt
                 if v.parse(f.ty, given.get_view(f.name)) is .Some(parsed) { out.put(f.name, parsed.clone()) }
                 v.path.truncate(v.path.len() - 1)
             }
-            if ty.passthrough {
-                for entry in given.entries {
-                    if ty.field(entry.key).is_none() { out.put(entry.key, entry.value.clone()) }
+            let rejected: Vec<Value> = []
+            for entry in given.entries {
+                if ty.field(entry.key).is_some() { continue }
+                match ty.unknown_keys {
+                    .Strip => {}
+                    .Keep => out.put(entry.key, entry.value.clone()),
+                    .Reject => rejected.push(Value.from_str(entry.key)),
+                    .Match(extra) => {
+                        v.path.push(Value.from_str(entry.key))
+                        if v.parse(extra.view(), .Some(entry.value)) is .Some(parsed) { out.put(entry.key, parsed.clone()) }
+                        v.path.truncate(v.path.len() - 1)
+                    }
                 }
+            }
+            if !rejected.is_empty() {
+                let keys = std.text.join([incur.json.stringify(key) for key in rejected], ", ")
+                v.issue(.UnrecognizedKeys(rejected.clone()), "Unrecognized key${if rejected.len() > 1 { "s" } else { "" }}: $keys")
             }
             return .Some(.Object(out))
         },

@@ -240,12 +240,13 @@ priv fn convert_object(object: incur.Object) -> Schema {
     }
     let ty = incur.Type.object(fields)
     let strict = object.get_view("additionalProperties") is .Some(.Bool(false))
-    ty.passthrough = !strict
+    ty.unknown_keys = if strict { .Reject } else { .Keep }
+    let extra = if object.get_view("additionalProperties") is .Some(given) && given is .Object(_) { Option.Some(convert(given.to_owned()).to_type()) } else { Option<incur.Type>.None }
+    if extra is .Some(converted) { ty.unknown_keys = .Match(Box.new(converted.clone())) }
     let s = node(ty)
     // A strict object rejects unknown keys on both sides; another schema describes them.
     if strict { s.input.put("additionalProperties", .Bool(false)) }
-    if object.get_view("additionalProperties") is .Some(extra) && extra is .Object(_) {
-        let converted = convert(extra.to_owned()).to_type()
+    if extra is .Some(converted) {
         s.output.put("additionalProperties", converted.json_schema(.Output))
         s.input.put("additionalProperties", converted.json_schema(.Input))
     }

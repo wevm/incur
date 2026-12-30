@@ -131,3 +131,38 @@ test "a server loads its OpenAPI document again after a failure" {
         assert server.handle(request, { _ => incur.Outcome.none() }).body.contains("listPets")
     }
 }
+
+test "a mounted CLI with a root command and subcommands answers to its aliases" {
+    let child = incur.Cli.new("remote", incur.Options { aliases: ["r"], root: .Some(incur.Command {}) })
+    child.command("list", incur.Command {})
+    let cli = incur.Cli.new("app")
+    cli.group(child)
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+        for case in [(["r"].to_vec(), "remote\n"), (["r", "list"].to_vec(), "remote list\n")] {
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.clone().serve_with(incur.cli.Invocation { argv: case.0.clone() }, { mut c => c.ok(c.route.clone()) })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+/// Answers a request with its own body.
+priv fn echo(request: incur.http.Request) -> incur.http.Response { incur.http.Response.text(request.body.clone() ?? "", 200, .Some("application/json")) }
+
+test "an OpenAPI body is checked against additionalProperties" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"post\":{\"operationId\":\"createPet\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"additionalProperties\":false},\"tags\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"number\"}}}}}}},\"responses\":{}}}}}")) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: Vec<(str, u16, str)> = [
+            ("{\"owner\":{\"name\":\"a\"},\"tags\":{\"n\":1}}", 200, "\"data\":{\"owner\":{\"name\":\"a\"},\"tags\":{\"n\":1}}"),
+            ("{\"owner\":{\"x\":1,\"name\":\"a\",\"y\":1}}", 400, "\"message\":\"Unrecognized keys: \\\"x\\\", \\\"y\\\"\""),
+            ("{\"tags\":{\"n\":1,\"k\":\"v\"}}", 400, "\"path\":\"tags.k\",\"expected\":\"number\""),
+        ]
+        for case in cases {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let response = server.handle(incur.http.Request { method: "POST", url: "http://localhost/api/createPet", headers, body: .Some(case.0.clone()) }, { _ => incur.Outcome.none() })
+            assert response.status == case.1 && response.body.contains(case.2)
+        }
+    }
+}

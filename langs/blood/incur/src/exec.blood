@@ -43,8 +43,8 @@ pub fn Cli.route(cli: Cli, path: str) -> str {
     let route = ""
     for token in path.split(" ") {
         let .Some(i) = index_of(commands, token) else { break }
-        let name = if commands[i].entry is .Alias(target) { target.clone() } else { token.clone() }
-        route = join_path(route, name)
+        if commands[i].entry is .Alias(target) { i = index_of(commands, target) ?? i }
+        route = join_path(route, commands[i].name)
         if commands[i].entry is .Group(group) { commands = group.get().commands.clone() }
     }
     route

@@ -252,18 +252,24 @@ pub fn Cli.configure(mut cli: Cli, path: str, change: (mut Command) -> ()) fails
     }
 }
 
-/// Mounts another CLI as a command group. A CLI with a root command and no subcommands mounts as
-/// a command, keeping its aliases.
+/// Mounts another CLI as a command group. A CLI with a root command keeps its aliases, and without
+/// subcommands it mounts as a command.
 pub fn Cli.group(mut cli: Cli, move child: Cli) {
     // Linked commands need their apps, so mounting carries them over.
     cli.apps.append_cloned(child.apps)
-    child.options.root = child.root_command()
     let name = child.name.clone()
-    if child.commands.is_empty() && child.options.root is .Some(root) {
-        cli.command(name, Command { aliases: child.options.aliases.clone(), ..root.clone() })
-        return
+    let aliases: Vec<str> = []
+    if child.root_command() is .Some(root) {
+        aliases = child.options.aliases.clone()
+        root.aliases = aliases.clone()
+        if child.commands.is_empty() {
+            cli.command(name, root)
+            return
+        }
+        child.options.root = .Some(root)
     }
     cli.put(name, .Group(Box.new(move child)))
+    for alias in aliases { cli.put(alias, .Alias(name.clone())) }
 }
 
 /// Registers a command that forwards requests to an HTTP handler, as `curl`-style argv: path
