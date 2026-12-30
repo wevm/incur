@@ -343,11 +343,30 @@ zig build npm -- --llms
 
 ## Release builds
 
-[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#zig) compiles the CLI for macOS and Linux and writes the compressed release assets, their checksums, and an installer. A [reusable workflow](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-workflow-for-other-languages) also publishes the GitHub release.
+[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#zig) compiles the CLI for macOS and Linux and writes the compressed release assets, their checksums, and an installer.
 
 ```sh
 npx incur build . --installer --repository owner/my-cli
 ```
+
+Copy this workflow to `.github/workflows/binary-release.yml` to build and test each platform, and to publish the GitHub release:
+
+```yaml
+name: Binary Release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
+    with:
+      language: zig
+```
+
+It releases the version in `build.zig.zon`, and does nothing when that release exists. The [guide](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-workflow-for-other-languages) lists every input.
 
 ## License
 

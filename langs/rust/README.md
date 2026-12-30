@@ -414,11 +414,30 @@ See [filtering output](https://github.com/wevm/incur#filtering-output) and [toke
 
 ## Release builds
 
-[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#rust) compiles the CLI for macOS and Linux and writes the compressed release assets, their checksums, and an installer. A [reusable workflow](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-workflow-for-other-languages) also publishes the GitHub release.
+[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#rust) compiles the CLI for macOS and Linux and writes the compressed release assets, their checksums, and an installer.
 
 ```sh
 npx incur build . --installer --repository owner/my-cli
 ```
+
+Copy this workflow to `.github/workflows/binary-release.yml` to build and test each platform, and to publish the GitHub release:
+
+```yaml
+name: Binary Release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
+    with:
+      language: rust
+```
+
+It releases the version in `Cargo.toml`, and does nothing when that release exists. The [guide](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-workflow-for-other-languages) lists every input.
 
 ## Examples
 
