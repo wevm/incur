@@ -1,0 +1,214 @@
+/// HTTP requests and responses, URLs and query strings, and the service that sends requests.
+namespace incur.http
+
+/// A header name and value.
+pub struct Header {
+    /// The name, lowercase.
+    pub name: str
+    /// The value.
+    pub value: str
+}
+
+/// Header fields with lowercase names, as the Fetch API's `Headers` normalizes them.
+pub struct Headers {
+    /// The fields in insertion order.
+    pub list: Vec<Header> = []
+}
+
+/// Borrows a header value, matching the name case-insensitively.
+pub fn Headers.get(h: Headers, name: str) -> Option<view str> {
+    for i in 0..h.list.len() {
+        if std.text.eq_ignore_ascii_case(h.list[i].name, name) { return .Some(h.list[i].value) }
+    }
+    .None
+}
+
+/// Sets a header, replacing an existing value.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    for i in 0..h.list.len() {
+        if std.text.eq_ignore_ascii_case(h.list[i].name, name) {
+            h.list[i].value = value.clone()
+            return
+        }
+    }
+    h.list.push(Header { name: std.text.ascii_lower_str(name), value: value.clone() })
+}
+
+/// Returns headers with the given fields.
+pub fn Headers.from_pairs(pairs: [(str, str)]) -> Headers {
+    let out = Headers {}
+    for pair in pairs { out.set(pair.0, pair.1) }
+    out
+}
+
+/// Returns the fields sorted by name, as iterating `Headers` does.
+pub fn Headers.sorted(h: Headers) -> Vec<Header> {
+    let out = h.list.clone()
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Returns the fields as a JSON object sorted by name, as `Object.fromEntries(headers)` does.
+pub fn Headers.to_value(h: Headers) -> incur.Value {
+    let out = incur.Object.new()
+    for header in h.sorted() { out.put_str(header.name, header.value) }
+    .Object(out)
+}
+
+/// An HTTP request.
+pub struct Request {
+    /// The absolute URL.
+    pub url: str
+    /// The method, such as `GET`.
+    pub method: str = "GET"
+    /// The headers.
+    pub headers: Headers = Headers {}
+    /// The body, or `.None` for none.
+    pub body: Option<str> = .None
+}
+
+/// An HTTP response.
+pub struct Response {
+    /// The status code.
+    pub status: u16 = 200
+    /// The headers.
+    pub headers: Headers = Headers {}
+    /// The body.
+    pub body: str = ""
+}
+
+/// Whether the status is in the 2xx range.
+pub fn Response.is_ok(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+
+/// Returns a response with a JSON body and an `application/json` content type.
+pub fn Response.json(value: incur.Value, status: u16 = 200) -> Response {
+    Response.text(incur.json.stringify(value), status, .Some("application/json"))
+}
+
+/// Returns a response with a body and an optional content type.
+pub fn Response.text(body: str, status: u16 = 200, content_type: Option<str> = .None) -> Response {
+    let headers = Headers {}
+    if content_type is .Some(kind) { headers.set("content-type", kind) }
+    Response { status, headers, body: body.clone() }
+}
+
+/// An absolute URL, normalized as JavaScript's `URL` does. Credentials and the fragment are
+/// dropped.
+pub struct Url {
+    /// The scheme, such as `http`.
+    pub scheme: str
+    /// The host with its port, if it is not the scheme's default.
+    pub host: str
+    /// The percent-encoded path, starting with `/`.
+    pub path: str
+    /// The query without `?`, or empty.
+    pub query: str = ""
+}
+
+/// Parses an absolute URL. Returns `.None` for text without a scheme and host.
+pub fn Url.parse(text: str) -> Option<Url> {
+    let parsed = try { std.url.parse(text)? } catch { std.Malformed { .. } => return .None }
+    Url.from_std(parsed)
+}
+
+priv fn Url.from_std(parsed: std.url.Url) -> Option<Url> {
+    if parsed.host.is_empty() { return .None }
+    let host = if parsed.port is .Some(port) { "${parsed.host}:$port" } else { parsed.host.clone() }
+    .Some(Url { scheme: parsed.scheme.clone(), host, path: parsed.path.clone(), query: parsed.query.clone() ?? "" })
+}
+
+/// Returns `<scheme>://<host>`.
+pub fn Url.origin(u: Url) -> str { "${u.scheme}://${u.host}" }
+
+/// Returns the URL as text.
+pub fn Url.to_text(u: Url) -> str {
+    if u.query.is_empty() { "${u.origin()}${u.path}" } else { "${u.origin()}${u.path}?${u.query}" }
+}
+
+/// Resolves a reference against this URL, as `new URL(reference, base)` does. A reference that is
+/// not valid is returned unchanged, so that requesting it fails.
+pub fn Url.resolve(base: Url, reference: str) -> str {
+    let resolved = try { std.url.parse(base.to_text())?.resolve(reference)? } catch { std.Malformed { .. } => return reference.clone() }
+    let .Some(url) = Url.from_std(resolved) else { return reference.clone() }
+    url.to_text()
+}
+
+/// The printable ASCII a URL path escapes, besides the space.
+priv const PATH_ESCAPED: [u8; 9] = b"\"#<>?^`{}"
+
+/// The punctuation `encodeURIComponent` keeps.
+priv const COMPONENT_KEPT: [u8; 9] = b"-_.!~*'()"
+
+/// Percent-encodes a URL path as setting `URL.pathname` does.
+pub fn encode_path(path: str) -> str { percent_encode(path, { b => b > ' ' && b != 0x7f && std.bytes.find_byte_opt(PATH_ESCAPED, b).is_none() }) }
+
+/// Percent-encodes text as `encodeURIComponent` does.
+pub fn encode_component(text: str) -> str { percent_encode(text, { b => incur.js.is_alphanumeric(b) || std.bytes.find_byte_opt(COMPONENT_KEPT, b).is_some() }) }
+
+/// Writes the bytes `keep` refuses as `%XX`.
+priv fn percent_encode(text: str, keep: u8 -> bool) -> str {
+    let out = std.text.with_capacity(text.len())
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < 0x80 && keep(b) {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_hex_u64_upper(b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+/// Decodes percent escapes, as `decodeURIComponent` does for valid input. Invalid escapes are kept
+/// as they are.
+pub fn decode_component(text: str, plus_as_space: bool) -> str {
+    let out = ""
+    if plus_as_space { std.enc.push_percent_decode_form_lossy(mut out, text) } else { std.enc.push_percent_decode_lossy(mut out, text) }
+    out
+}
+
+/// Query parameters in order, as `URLSearchParams` holds them.
+pub struct SearchParams {
+    /// The names and values.
+    pub list: Vec<(str, str)> = []
+}
+
+/// Parses a query string without its `?`.
+pub fn SearchParams.parse(query: str) -> SearchParams {
+    let out = SearchParams {}
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq = pair.find("=") ?? pair.len()
+        let value = if eq < pair.len() { decode_component(pair[eq + 1..], true) } else { "" }
+        out.list.push((decode_component(pair[..eq], true), value))
+    }
+    out
+}
+
+/// Sets a parameter: replaces the first with this name and removes the rest, or appends.
+pub fn SearchParams.set(mut p: SearchParams, key: str, value: str) {
+    let first = p.list.find_index({ pair => pair.0 == key })
+    let .Some(at) = first else {
+        p.list.push((key.clone(), value.clone()))
+        return
+    }
+    p.list[at].1 = value.clone()
+    let kept: Vec<(str, str)> = []
+    let i: u64 = 0
+    for pair in p.list {
+        if i <= at || pair.0 != key { kept.push(pair.clone()) }
+        i += 1
+    }
+    p.list = kept
+}
+
+/// Returns the parameters as `application/x-www-form-urlencoded` text.
+pub fn SearchParams.to_text(p: SearchParams) -> str {
+    let out = ""
+    for pair in p.list {
+        if !out.is_empty() { out.push("&") }
+        std.url.push_query(mut out, pair.0, pair.1)
+    }
+    out
+}

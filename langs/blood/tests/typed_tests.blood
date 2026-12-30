@@ -1,0 +1,68 @@
+/// Contract tests for `@derive(incur.Schema)` and `@derive(incur.Commands)`.
+namespace incur_tests.typed
+
+@derive(incur.Schema, Eq)
+pub enum Level { Debug, WarnAll, @incur.Schema(rename: "ERR") Error }
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "camelCase", omit_none: true)
+pub struct Item {
+    /// The item name.
+    pub full_name: str
+    @incur.Schema(min: 1, max: 5) pub size: u8 = 3
+    pub level: Level = Level.WarnAll
+    pub tags: Vec<str> = []
+    pub note: Option<str> = .None
+    pub ratio: f64 = 0.5
+}
+
+test "a struct describes its fields, defaults and bounds" {
+    assert incur.json.stringify(incur.schema_of<Item>().json_schema(.Input)) == "{\"type\":\"object\",\"properties\":{\"fullName\":{\"type\":\"string\",\"description\":\"The item name.\"},\"size\":{\"default\":3,\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"level\":{\"default\":\"warn-all\",\"type\":\"string\",\"enum\":[\"debug\",\"warn-all\",\"ERR\"]},\"tags\":{\"default\":[],\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"note\":{\"type\":\"string\"},\"ratio\":{\"default\":0.5,\"type\":\"number\"}},\"required\":[\"fullName\"]}"
+}
+
+test "a struct decodes and encodes" {
+    let item: Item = incur.Schema.decode(incur.json.parse("{\"fullName\":\"a\",\"size\":2,\"level\":\"ERR\",\"tags\":[\"x\"],\"ratio\":2}")?)
+    assert item.level == .Error
+    assert incur.json.stringify(incur.Schema.encode(item)) == "{\"fullName\":\"a\",\"size\":2,\"level\":\"ERR\",\"tags\":[\"x\"],\"ratio\":2}"
+}
+
+/// Installs a package.
+@derive(incur.Commands)
+@incur.Commands(aliases: "i add")
+pub struct Install {
+    /// Package name.
+    @incur.Commands(arg: true) pub package: Option<str> = .None
+    @incur.Commands(alias: "D") pub save_dev: bool = false
+    @incur.Commands(env: true) pub api_token: str = "none"
+}
+
+@derive(incur.Commands)
+pub enum Remote { Add(Install), List }
+
+@derive(incur.Commands)
+pub enum Git {
+    /// Shows status.
+    Status
+    Install(Install)
+    Remote(Remote)
+}
+
+test "commands mount and read back" {
+    let cli = incur.Cli.new("git")
+    incur.Commands.declare<Git>(mut cli)
+    assert cli.commands.len() == 5
+    let c = incur.Context { options: incur.json.parse("{\"saveDev\":true}")? }
+    let read: Git = incur.Commands.read(c, "remote add")
+    assert read is .Remote(.Add(install)) && install.save_dev
+}
+
+test "command structs split into arguments, options and environment" {
+    let cli = incur.Cli.new("install")
+    incur.Commands.declare<Install>(mut cli)
+    let .Some(root) = cli.root_command() else { fail std.NotFound {} }
+    assert root.description == .Some("Installs a package.")
+    assert cli.options.aliases == ["i", "add"]
+    for part in [(root.args.clone(), "package"), (root.options.clone(), "saveDev"), (root.env.clone(), "API_TOKEN")] {
+        assert part.0 is .Some(ty) && ty.fields().len() == 1 && ty.fields()[0].name == part.1
+    }
+}

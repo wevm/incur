@@ -1,0 +1,163 @@
+/// Elicitation: asks the user of a 2026-07-28 MCP client for input while a command runs as a tool.
+///
+/// MCP tool calls are stateless: a call that needs input stops the command and answers
+/// `input_required`, and the client retries the call with the answer. The command reruns, and its
+/// `n`th elicitation reads the answer keyed `elicit-n`. Earlier answers ride in `requestState`,
+/// since a retry carries only the answers to the latest request.
+namespace incur
+
+/// How the user answered an elicitation.
+@derive(Copy, Eq)
+pub enum Action {
+    /// The user submitted the form, or agreed to open the URL.
+    Accept
+    /// The user declined.
+    Decline
+    /// The user dismissed the request.
+    Cancel
+}
+
+/// Returns the name MCP uses.
+pub fn Action.name(a: Action) -> str {
+    match a { .Accept => "accept", .Decline => "decline", .Cancel => "cancel" }
+}
+
+/// The user's answer to an elicitation.
+pub struct Elicited<T> {
+    /// How the user answered.
+    pub action: Action
+    /// The submitted fields of an accepted form.
+    pub content: Option<T>
+}
+
+/// The answers one tool call carries and what it still needs.
+pub struct Elicitation {
+    /// The client's `elicitation` capability, or `.None` when it declares none.
+    pub declared: Option<Value> = .None
+    /// Answers keyed by input request.
+    pub responses: Object = Object {}
+    /// The number of elicitations so far.
+    pub count: u64 = 0
+    /// The `input_required` result of the first unanswered elicitation.
+    pub pending: Option<Value> = .None
+}
+
+/// Reads the client capabilities and answers of a 2026-07-28 tool call.
+pub fn Elicitation.from_call(capabilities: Option<Value>, params: Value) -> Elicitation {
+    let e = Elicitation {}
+    if (capabilities.clone() ?? .Null).get_cloned("elicitation") is .Some(declared) && declared.is_object() { e.declared = .Some(declared.clone()) }
+    if params.get_str("requestState") is .Some(state) {
+        // State that is not JSON holds no answers.
+        let parsed = incur.json.parse(state) ?? .Null
+        if parsed is .Object(answers) {
+            for answer in answers.entries { e.responses.put(answer.key, answer.value.clone()) }
+        }
+    }
+    if params.get_view("inputResponses") is .Some(given) && given is .Object(answers) {
+        for answer in answers.entries {
+            // Like the SDK, drop responses that are not bare result objects.
+            let bare = answer.value.is_object() && answer.value.get_view("method").is_none() && answer.value.get_view("result").is_none()
+            if bare { e.responses.put(answer.key, answer.value.clone()) }
+        }
+    }
+    e
+}
+
+/// Asks the user to fill in a form with the fields of `T`, and returns the answer.
+///
+/// The first time, this fails with `INPUT_REQUIRED`, which the command should pass on with `?`.
+/// The command then runs again from the start with the answer. Clients that do not support forms,
+/// and commands run outside MCP, fail with `ELICITATION_UNSUPPORTED`.
+pub fn Context.elicit<T: Schema>(mut c: Context, message: str) -> Elicited<T> fails { Error } {
+    let key = next_elicitation(mut c, "form")?
+    let ty = Schema.describe<T>()
+    if elicited_action(c, key) is .Some(action) {
+        if action != .Accept { return Elicited { action, content: .None } }
+        if elicited_response(c, key).get_cloned("content") is .Some(content) && content.is_object() {
+            // The client is asked again when the content does not validate.
+            if (try incur.parser.validate(ty, content)).ok() is .Some(valid) { return Elicited { action, content: .Some(Schema.decode(valid)) } }
+        }
+    }
+    // Clients answer with what the schema accepts, so fields with defaults are optional.
+    let schema = ty.json_schema(.Input)
+    let requested = Object.new()
+    requested.put_str("type", "object")
+    requested.put("properties", schema.get_cloned("properties") ?? Value.empty_object())
+    if schema.get_cloned("required") is .Some(required) { requested.put("required", required.clone()) }
+    let params = Object.new()
+    params.put_str("mode", "form")
+    params.put_str("message", message)
+    params.put("requestedSchema", .Object(requested))
+    fail input_required(mut c, key, params)
+}
+
+/// Sends the user to a URL, such as a sign-in page, and returns whether they agreed to open it.
+///
+/// Fails like `Context.elicit`.
+pub fn Context.elicit_url(mut c: Context, message: str, url: str) -> Elicited<()> fails { Error } {
+    let key = next_elicitation(mut c, "url")?
+    if elicited_action(c, key) is .Some(action) { return Elicited { action, content: .None } }
+    let params = Object.new()
+    params.put_str("mode", "url")
+    params.put_str("message", message)
+    params.put_str("url", url)
+    fail input_required(mut c, key, params)
+}
+
+/// Counts an elicitation and returns the key of its answer, or fails when the client does not
+/// support the mode.
+priv fn next_elicitation(mut c: Context, mode: str) -> str fails { Error } {
+    let e = c.elicitation.clone() ?? Elicitation {}
+    let key = "elicit-${e.count}"
+    e.count += 1
+    // Clients that declare no mode support forms.
+    let supported = if e.declared is .Some(declared) {
+        declared.get_view(mode).is_some() || mode == "form" && declared.get_view("url").is_none()
+    } else {
+        false
+    }
+    if c.elicitation.is_some() { c.elicitation = .Some(e) }
+    if supported { return key }
+    fail Error {
+        code: "ELICITATION_UNSUPPORTED",
+        message: "Elicitation requires an MCP client that supports $mode elicitation.",
+        retryable: .Some(false),
+    }
+}
+
+priv fn elicited_response(c: Context, key: str) -> Value {
+    if c.elicitation is .Some(e) && e.responses.get_view(key) is .Some(response) { response.to_owned() } else { .Null }
+}
+
+/// Reads the action of an answer the client sent.
+priv fn elicited_action(c: Context, key: str) -> Option<Action> {
+    match elicited_response(c, key).get_str("action") ?? "" {
+        "accept" => .Some(.Accept),
+        "decline" => .Some(.Decline),
+        "cancel" => .Some(.Cancel),
+        _ => .None,
+    }
+}
+
+/// Records what the client must ask, unless an earlier elicitation already waits, and returns the
+/// error that stops the command.
+priv fn input_required(mut c: Context, key: str, params: Object) -> Error {
+    if c.elicitation.clone() is .Some(e) && e.pending.is_none() {
+        let request = Object.new()
+        request.put_str("method", "elicitation/create")
+        request.put("params", .Object(params.clone()))
+        let requests = Object.new()
+        requests.put(key, .Object(request))
+        let pending = Object.new()
+        pending.put_str("resultType", "input_required")
+        pending.put("inputRequests", .Object(requests))
+        let answered = Object.new()
+        for i in 0..e.count - 1 {
+            let earlier = "elicit-$i"
+            if e.responses.get_view(earlier) is .Some(response) { answered.put(earlier, response.to_owned()) }
+        }
+        if !answered.is_empty() { pending.put_str("requestState", incur.json.stringify(.Object(answered))) }
+        c.elicitation = .Some(Elicitation { pending: .Some(.Object(pending)), ..e.clone() })
+    }
+    Error { code: "INPUT_REQUIRED", message: "Waiting for the user to respond.", retryable: .Some(false) }
+}

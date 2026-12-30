@@ -1,0 +1,594 @@
+/// Help, manifests, completions and the built-in commands.
+namespace incur.cli
+
+/// Lists the children of a group for help output, sorted by name.
+priv fn help_entries(commands: [incur.Named]) -> Vec<incur.help.Entry> {
+    let out: Vec<incur.help.Entry> = []
+    for named in commands {
+        let description = match named.entry {
+            .Alias(_) => continue,
+            .Command(command) => command.get().description,
+            .Group(group) => group.get().options.description,
+            .Gateway(gateway) => gateway.get().description,
+        }
+        out.push(incur.help.Entry { name: named.name.clone(), description })
+    }
+    out.sort_by { a, b => incur.js.locale_compare(a.name, b.name) }
+    out
+}
+
+/// The help options every page shares.
+priv fn help_options(r: Runner) -> incur.help.Options {
+    incur.help.Options {
+        config_flag: config_flag(r.cli),
+        globals: r.cli.options.globals.clone(),
+        // Built-ins that a registered command or alias shadows are unreachable.
+        hide_builtins: [b.0.clone() for b in BUILTINS if incur.index_of(r.cli.commands, b.0).is_some()],
+        hide_skills: r.cli.options.sync.is_none(),
+        hide_update: r.cli.options.update.is_none(),
+    }
+}
+
+/// The help options of a command.
+priv fn command_options(r: Runner, command: incur.Command) -> incur.help.Options needs { std.sys.Env } {
+    let env = incur.Object.new()
+    if command.env is .Some(ty) {
+        for f in ty.fields() { if std.sys.Env.var(f.name) is .Some(value) { env.put_str(f.name, value) } }
+    }
+    incur.help.Options {
+        args: command.args.clone(),
+        description: command.description.clone(),
+        env: command.env.clone(),
+        env_source: env,
+        examples: command.examples.clone(),
+        hint: command.hint.clone(),
+        options: command.options.clone(),
+        usage: command.usage.clone(),
+        ..help_options(r),
+    }
+}
+
+/// Help for the CLI itself: its root command, or its commands.
+priv fn cli_help(r: Runner) -> str needs { std.sys.Env } {
+    let cli = r.cli
+    let commands = help_entries(cli.commands)
+    if cli.root_command() is .Some(root) {
+        return incur.help.format_command(cli.name, incur.help.Options {
+            aliases: cli.options.aliases.clone(), commands, root: true, version: cli.options.version.clone(), ..command_options(r, root),
+        })
+    }
+    incur.help.format_root(cli.name, incur.help.Options {
+        aliases: cli.options.aliases.clone(), commands, description: cli.options.description.clone(), root: true, version: cli.options.version.clone(),
+        ..help_options(r),
+    })
+}
+
+/// Help for the resolved target.
+priv fn target_help(r: Runner, target: Target) -> str needs { std.sys.Env } {
+    let cli = r.cli
+    match target {
+        .Group { commands, description, path } => incur.help.format_root("${cli.name} $path", incur.help.Options {
+            commands: help_entries(commands), description: description.clone(), ..help_options(r),
+        }),
+        .Unknown { .. } => {
+            if cli.commands.is_empty() {
+                return incur.help.format_root(cli.name, incur.help.Options {
+                    aliases: cli.options.aliases.clone(), description: cli.options.description.clone(), root: true, version: cli.options.version.clone(),
+                    ..help_options(r),
+                })
+            }
+            cli_help(r)
+        }
+        .Run(resolved) => {
+            let is_root = resolved.path == cli.name
+            let name = if is_root { cli.name.clone() } else { "${cli.name} ${resolved.path}" }
+            match resolved.action {
+                .Command(command) => {
+                    if is_root { return cli_help(r) }
+                    incur.help.format_command(name, incur.help.Options {
+                        aliases: command.aliases.clone(), commands: help_entries(resolved.commands), ..command_options(r, command),
+                    })
+                }
+                .Gateway(gateway) => {
+                    // A root handler on a CLI with commands shows the CLI's help.
+                    if is_root && !cli.commands.is_empty() {
+                        return incur.help.format_root(cli.name, incur.help.Options {
+                            aliases: cli.options.aliases.clone(), commands: help_entries(cli.commands), description: cli.options.description.clone(),
+                            root: true, version: cli.options.version.clone(), globals: .None, ..help_options(r),
+                        })
+                    }
+                    incur.fetch.help(name, gateway.description)
+                }
+            }
+        }
+    }
+}
+
+/// Writes the validation errors of a command, then its help.
+priv fn write_validation_help(mut r: Runner, command: incur.Command, path: str, e: incur.Error) needs { std.sys.Env, std.sys.Stdio } {
+    let lines: Vec<str> = []
+    for f in e.field_errors {
+        let head = f.path.split(".")[0].clone()
+        let suffix = f.path[head.len()..].clone()
+        let is_option = has_field(command.options, head)
+        let is_env = !is_option && has_field(command.env, head)
+        let (kind, label) = if is_option { ("option", "--${incur.js.to_kebab(head)}$suffix") }
+            else if is_env { ("environment variable", f.path.clone()) }
+            else { ("argument", "<${f.path}>") }
+        lines.push(if f.missing { "Error: missing required $kind $label" }
+            else if is_env { "Error: invalid value for environment variable $label: ${f.message}" }
+            else { "Error: invalid value for $label: ${f.message}" })
+    }
+    let name = if path == r.cli.name { path.clone() } else { "${r.cli.name} $path" }
+    let help = incur.help.format_command(name, incur.help.Options { globals: .None, hide_builtins: [], hide_skills: false, hide_update: false, ..command_options(r, command) })
+    write_line("${std.text.join(lines, "\n")}\nSee below for usage.\n\n$help")
+    r.exit = 1
+}
+
+priv fn has_field(ty: Option<incur.Type>, name: str) -> bool { if ty is .Some(object) { object.field(name).is_some() } else { false } }
+
+/// Adds a JSON Schema per declared input and output to an object.
+priv fn put_schemas(mut out: incur.Object, command: incur.Command) {
+    let parts = [("args", command.args.clone()), ("env", command.env.clone()), ("options", command.options.clone()), ("output", command.output.clone())]
+    for part in parts { if part.1 is .Some(ty) { out.put(part.0, ty.json_schema()) } }
+}
+
+/// Writes the schemas of the resolved command.
+priv fn write_schema(mut r: Runner, target: Target) needs { std.sys.Stdio } {
+    match target {
+        .Group { commands, description, path } => write_line(incur.help.format_root("${r.cli.name} $path", incur.help.Options {
+            commands: help_entries(commands), description: description.clone(), hide_skills: false, ..help_options(r),
+        })),
+        .Unknown { token, commands, path } => {
+            let parent = if path.is_empty() { r.cli.name.clone() } else { "${r.cli.name} $path" }
+            write_line("Error: ${not_found(token, parent, suggest(token, names(commands))).message}")
+            r.exit = 1
+        }
+        .Run(resolved) => match resolved.action {
+            .Gateway(_) => {
+                write_line("--schema is not supported for fetch commands.")
+                r.exit = 1
+            }
+            .Command(command) => {
+                let out = incur.Object.new()
+                put_schemas(mut out, command)
+                if r.cli.options.globals is .Some(ty) { out.put("globals", ty.json_schema()) }
+                write_line(incur.formatter.format(.Object(out), flag_format(r)))
+            }
+        },
+    }
+}
+
+/// Writes the `--llms` or `--llms-full` manifest of the CLI, or of the group or command tokens name.
+priv fn write_manifest(r: Runner, tokens: [str]) needs { std.sys.Stdio } {
+    let cli = r.cli
+    let commands = cli.commands.clone()
+    let root = cli.root_command()
+    let description = cli.options.description.clone()
+    let prefix = ""
+    for token in tokens {
+        let .Some(entry) = lookup(commands, token) else { break }
+        if entry is .Group(boxed) {
+            let group = boxed.get()
+            commands = group.commands.clone()
+            description = group.options.description.clone()
+            root = group.options.root.clone()
+            prefix = incur.join_path(prefix, token)
+        } else {
+            commands = [incur.Named { name: token.clone(), entry }]
+            root = .None
+            break
+        }
+    }
+    // Tokens that name no group leave the CLI's own root command in place.
+    if prefix.is_empty() { root = cli.root_command() }
+    let full = r.flags.llms_full
+    let format = r.flags.format ?? incur.Format.Md
+    if format == .Md {
+        // Markdown manifests show `Sync.command`, such as `bunx @scope/cli`, in place of the name.
+        let shown = cli.name.clone()
+        if cli.options.sync is .Some(sync) && sync.command is .Some(command) { shown = command.clone() }
+        let scoped = if prefix.is_empty() { shown } else { "$shown $prefix" }
+        let manifest = incur.manifest_of(root, commands, "")
+        return write_line(if full { incur.skill.generate(scoped, manifest.commands, manifest.groups) } else { incur.skill.index(scoped, manifest.commands, description) })
+    }
+    let entries: Vec<(str, incur.Value)> = []
+    add_entries(mut entries, commands, prefix, full)
+    if root is .Some(command) && !prefix.is_empty() { entries.push((prefix.clone(), manifest_entry(prefix, command, full))) }
+    entries.sort_by { a, b => incur.js.locale_compare(a.0, b.0) }
+    let out = incur.Object.new()
+    out.put_str("version", "incur.v1")
+    out.put("commands", .Array([entry.1.clone() for entry in entries]))
+    if cli.options.globals is .Some(ty) { out.put("globals", ty.json_schema()) }
+    write_line(incur.formatter.format(.Object(out), format))
+}
+
+/// Collects JSON manifest entries with their paths.
+priv fn add_entries(mut out: Vec<(str, incur.Value)>, commands: [incur.Named], prefix: str, full: bool) {
+    for named in commands {
+        let path = incur.join_path(prefix, named.name)
+        match named.entry {
+            .Alias(_) => {}
+            .Command(command) => out.push((path.clone(), manifest_entry(path, command.get(), full))),
+            .Gateway(gateway) => out.push((path.clone(), manifest_entry(path, incur.Command { description: gateway.get().description }, false))),
+            .Group(boxed) => {
+                let group = boxed.get()
+                if group.options.root is .Some(root) { out.push((path.clone(), manifest_entry(path, root, full))) }
+                add_entries(mut out, group.commands, path, full)
+            }
+        }
+    }
+}
+
+priv fn manifest_entry(path: str, command: incur.Command, full: bool) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str("name", path)
+    out.put_str_if_some("description", incur.non_empty(command.description))
+    if !full { return .Object(out) }
+    let schemas = incur.Object.new()
+    put_schemas(mut schemas, command)
+    if !schemas.is_empty() { out.put("schema", .Object(schemas)) }
+    if !command.examples.is_empty() {
+        let examples: Vec<incur.Value> = []
+        for e in incur.prefixed_examples(command.examples, path) {
+            let entry = incur.Object.new()
+            entry.put_str("command", e.command)
+            entry.put_str_if_some("description", e.description)
+            examples.push(.Object(entry))
+        }
+        out.put("examples", .Array(examples))
+    }
+    .Object(out)
+}
+
+/// Adds a suggestion to upgrade when a newer version is known.
+priv fn add_update_notice(mut r: Runner) needs { incur.Host } {
+    let .Some(update) = r.cli.options.update else { return }
+    let .Some(available) = incur.update.notice(r.cli.name, update, r.cli.options.version, r.program) else { return }
+    r.notice = merge(r.notice, .Some(incur.FormattedCtaBlock {
+        commands: [incur.FormattedCta {
+            command: "${r.display_name} --update",
+            description: .Some("upgrade from ${available.current} to ${available.latest}"),
+        }],
+        description: "Update available for ${available.name}:",
+    }))
+}
+
+/// Installs the latest version for `--update`.
+priv fn install_update(mut r: Runner) needs { incur.Host } fails { incur.Error } {
+    let .Some(update) = r.cli.options.update else { return }
+    let done = try { incur.update.install(r.cli.name, update, r.cli.options.version, r.program)? } catch {
+        e => fail incur.Error { code: "UPDATE_FAILED", message: e.message.clone() },
+    }
+    if r.human {
+        write_line("${if done.deferred { "✓ Update staged for" } else { "✓ Updated" }} ${done.name}")
+        if done.command is .Some(command) { write_line("  $command") }
+        if done.deferred { write_line("  Installation will finish after this process exits.") }
+        return
+    }
+    let out = incur.Object.new()
+    out.put_str_if_some("command", done.command)
+    if done.deferred { out.put("deferred", .Bool(true)) }
+    out.put_str("name", done.name)
+    write_line(incur.formatter.format(.Object(out), flag_format(r)))
+}
+
+/// Runs `completions`, `skills` or `mcp`. `rest` holds the tokens after the command.
+priv fn run_builtin(mut r: Runner, builtin: str, rest: [str], argv: [str], run: (mut incur.Context) -> incur.Outcome) needs { incur.Host } fails { incur.Error } {
+    let name = r.cli.name.clone()
+    if builtin == "completions" {
+        if rest.is_empty() || r.flags.help { return write_line(completions_help(name)) }
+        let .Some(shell) = incur.completions.Shell.from_name(rest[0]) else {
+            write_line(incur.Error { code: "INVALID_SHELL", message: "Unknown shell '${rest[0]}'. Supported: bash, fish, nushell, zsh" }.to_human())
+            r.exit = 1
+            return
+        }
+        return write_line(completion_scripts(r.cli, shell))
+    }
+    let subs = subcommands(builtin)
+    if rest.is_empty() {
+        return write_line(incur.help.format_root("$name $builtin", incur.help.Options {
+            aliases: if builtin == "skills" { ["skill"] } else { [] },
+            commands: [incur.help.Entry { name: s.name.clone(), description: .Some(s.description.clone()) } for s in subs],
+            description: .Some(if builtin == "skills" { "Sync skill files to agents" } else { "Register as MCP server" }),
+        }))
+    }
+    let token = rest[0].clone()
+    let sub = ""
+    for s in subs { if s.name == token || s.aliases.contains(token) { sub = s.name.clone() } }
+    if sub.is_empty() { return write_unknown_subcommand(mut r, "$name $builtin", token, subs, argv) }
+    if r.flags.help { return write_line(subcommand_help(name, builtin, sub)) }
+    match "$builtin $sub" {
+        "mcp doctor" => {
+            let result = incur.mcp.doctor(r.cli, run)
+            write_line(incur.formatter.format(result.value, flag_format(r)))
+            if !result.ok { r.exit = 1 }
+        }
+        "mcp add" => add_mcp(mut r, rest[1..])?,
+        "skills list" => list_skills(r),
+        _ => add_skills(mut r, rest[1..]),
+    }
+}
+
+priv fn write_unknown_subcommand(mut r: Runner, parent: str, token: str, subs: [Subcommand], argv: [str]) needs { std.sys.Stdio } {
+    let candidates: Vec<str> = []
+    for s in subs {
+        candidates.push(s.name.clone())
+        candidates.append_cloned(s.aliases)
+    }
+    let suggestion = suggest(token, candidates)
+    let e = not_found(token, parent, suggestion)
+    let cta = not_found_cta(r.cli.name, argv, token, suggestion, "$parent --help")
+    if r.human {
+        write_line(e.to_human())
+        write_line(cta.to_human())
+    } else {
+        let out = incur.Object.new()
+        out.put_str("code", e.code)
+        out.put_str("message", e.message)
+        out.put("cta", cta.to_value())
+        write_line(incur.formatter.format(.Object(out), .Toon))
+    }
+    r.exit = 1
+}
+
+priv fn optional_flag(move ty: incur.Type, text: str) -> incur.Type { ty.with_optional().with_description(text) }
+
+/// Help for a subcommand of `skills` or `mcp`.
+priv fn subcommand_help(name: str, builtin: str, sub: str) -> str {
+    let project = incur.Field.new("noGlobal", optional_flag(incur.Type.boolean(), "Install to project instead of globally"))
+    let options: Option<incur.Type> = match "$builtin $sub" {
+        "mcp add" => .Some(incur.Type.object([
+            incur.Field.new("agent", optional_flag(incur.Type.string(), "Target a specific agent (e.g. claude-code, cursor)")),
+            incur.Field.new("command", optional_flag(incur.Type.string(), "Override the command agents will run (e.g. \"pnpm my-cli --mcp\")")).with_alias("c"),
+            project,
+        ])),
+        "skills add" => .Some(incur.Type.object([
+            incur.Field.new("depth", optional_flag(incur.Type.number(), "Grouping depth for skill files (default: 1)")), project,
+        ])),
+        _ => .None,
+    }
+    let aliases: Vec<str> = []
+    let description: Option<str> = .None
+    for s in subcommands(builtin) {
+        if s.name == sub {
+            aliases = s.aliases.clone()
+            description = .Some(s.description.clone())
+        }
+    }
+    incur.help.format_command("$name $builtin $sub", incur.help.Options { aliases, description, hide_global_options: true, options })
+}
+
+/// The completion scripts of every CLI name.
+priv fn completion_scripts(cli: incur.Cli, shell: incur.completions.Shell) -> str {
+    let scripts: Vec<str> = [incur.completions.register(shell, cli.name)]
+    for alias in cli.options.aliases { scripts.push(incur.completions.register(shell, alias)) }
+    std.text.join(scripts, "\n")
+}
+
+/// Help for `completions`.
+priv fn completions_help(name: str) -> str {
+    let rows = [
+        ("bash", "eval \"$$($name completions bash)\"", "# add to ~/.bashrc"),
+        ("fish", "$name completions fish | source", "# add to ~/.config/fish/config.fish"),
+        ("nushell", "see `$name completions nushell`", "# add to config.nu"),
+        ("zsh", "eval \"$$($name completions zsh)\"", "# add to ~/.zshrc"),
+    ]
+    let width: u64 = 0
+    for row in rows { width = std.num.max(width, incur.js.utf16_len(row.1)) }
+    let hint = "Setup:"
+    for row in rows { hint.push("\n  ${incur.js.pad(row.0, 7)}  ${incur.js.pad(row.1, width)}  ${row.2}") }
+    let shell = incur.Type.one_of(["bash", "fish", "nushell", "zsh"]).with_description("Shell to generate completions for")
+    incur.help.format_command("$name completions", incur.help.Options {
+        args: .Some(incur.Type.object([incur.Field.new("shell", shell)])),
+        description: .Some("Generate shell completion script"),
+        hide_global_options: true,
+        hint: .Some(hint),
+    })
+}
+
+/// Writes the failure of a built-in command.
+priv fn write_builtin_failure(mut r: Runner, code: str, message: str) needs { std.sys.Stdio } {
+    let out = incur.Object.new()
+    out.put_str("code", code)
+    out.put_str("message", message)
+    write_line(incur.formatter.format(.Object(out), flag_format(r)))
+    r.exit = 1
+}
+
+/// One line per skill: a mark, the name and the description in a column.
+priv fn skill_lines(skills: [(str, str, Option<str>)]) -> Vec<str> {
+    let width: u64 = 0
+    for s in skills { width = std.num.max(width, incur.js.utf16_len(s.1)) }
+    let lines: Vec<str> = []
+    for s in skills { lines.push(if incur.non_empty(s.2) is .Some(text) { "  ${s.0} ${incur.js.pad(s.1, width)}  $text" } else { "  ${s.0} ${s.1}" }) }
+    lines
+}
+
+priv fn plural(count: u64, noun: str) -> str { if count == 1 { "1 $noun" } else { "$count ${noun}s" } }
+
+/// Lists skills with their install status.
+priv fn list_skills(r: Runner) needs { incur.Host } {
+    let skills = incur.sync.list(r.cli, r.program)
+    if skills.is_empty() { return write_line("No skills found.") }
+    let lines = skill_lines([(if s.installed { "✓" } else { "✗" }, s.name.clone(), s.description.clone()) for s in skills])
+    let installed: u64 = 0
+    for s in skills { if s.installed { installed += 1 } }
+    write_line("${std.text.join(lines, "\n")}\n\n${plural(skills.len(), "skill")} ($installed installed)")
+}
+
+/// Generates and installs skill files.
+priv fn add_skills(mut r: Runner, rest: [str]) needs { incur.Host } {
+    let sync = r.cli.options.sync.clone() ?? incur.Sync {}
+    let depth = sync.depth
+    let i = for k in 0..rest.len() { if rest[k] == "--depth" { break Option.Some(k) } } else { Option<u64>.None }
+    if i is .Some(k) {
+        depth = incur.js.to_number(if k + 1 < rest.len() { rest[k + 1].clone() } else { "undefined" })
+    } else {
+        for token in rest { if token.starts_with("--depth=") { depth = incur.js.to_number(token.split("=")[1]); break } }
+    }
+    // Progress and the summary are for people; an explicit format prints only the result.
+    let quiet = r.flags.format.is_some()
+    if !quiet { write("Syncing...") }
+    let result = try { incur.sync.add(r.cli, depth, !has_token(rest, "--no-global"), r.program)? } catch {
+        e => return write_builtin_failure(mut r, "SYNC_SKILLS_FAILED", e.message),
+    }
+    if !quiet {
+        let lines = skill_lines([("✓", s.name.clone(), s.description.clone()) for s in result.skills])
+        lines.push("\n${plural(result.skills.len(), "skill")} synced")
+        if incur.non_empty(sync.body) is .Some(body) { lines.push("\n$body") }
+        if !sync.suggestions.is_empty() { lines.push("\nYour agent can now use ${r.cli.name}. Try asking:") }
+        for s in sync.suggestions { lines.push("  \"$s\"") }
+        lines.push("\nRun `${r.cli.name} --help` to see the full command reference.")
+        write("\r\x1b[K")
+        write_line(std.text.join(lines, "\n"))
+    }
+    if !r.flags.full_output && !quiet { return }
+    let out = incur.Object.new()
+    out.put("skills", incur.Value.from_strs(result.paths))
+    out.put_str_if_some("body", incur.non_empty(sync.body))
+    if r.flags.full_output && !result.agents.is_empty() {
+        let agents: Vec<incur.Value> = []
+        for agent in result.agents {
+            let entry = incur.Object.new()
+            entry.put_str("agent", agent.agent)
+            entry.put_str("path", agent.path)
+            entry.put_str("mode", agent.mode)
+            agents.push(.Object(entry))
+        }
+        out.put("agents", .Array(agents))
+    }
+    write_line(incur.formatter.format(.Object(out), flag_format(r)))
+}
+
+priv fn has_token(tokens: [str], token: str) -> bool { for t in tokens { if t == token { break true } } else { false } }
+
+/// Registers the CLI as an MCP server with agents.
+priv fn add_mcp(mut r: Runner, rest: [str]) needs { incur.Host } fails { incur.Error } {
+    let settings = r.cli.options.mcp.clone() ?? incur.Mcp {}
+    let command = settings.command.clone()
+    let agents = settings.agents.clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        // `--command`, `-c` and `--agent`, spaced or with `=`.
+        let token = rest[i].clone()
+        let flag = token.split("=")[0].clone()
+        i += 1
+        if flag != "--agent" && flag != "--command" && flag != "-c" { continue }
+        let value = ""
+        if flag.len() < token.len() { value = token[flag.len() + 1..].clone() } else if i < rest.len() {
+            value = rest[i].clone()
+            i += 1
+        }
+        // A blank or option-shaped value is missing, so it cannot swallow the next flag.
+        if incur.js.trim(value).is_empty() || (value.len() > 1 && value.starts_with("-")) { fail incur.Error.new("Missing value for flag: $flag") }
+        if flag == "--agent" { agents.push(value) } else { command = .Some(value) }
+    }
+    let name = settings.name.clone() ?? r.cli.name
+    let quiet = r.flags.format.is_some()
+    if !quiet { write("Registering MCP server...") }
+    let result = try { incur.sync.register(r.cli, name, command, !has_token(rest, "--no-global"), agents, r.program)? } catch {
+        e => return write_builtin_failure(mut r, "MCP_ADD_FAILED", e.message),
+    }
+    if !quiet {
+        let lines: Vec<str> = ["✓ Registered $name as MCP server"]
+        if !result.agents.is_empty() { lines.push("  Agents: ${std.text.join(result.agents, ", ")}") }
+        lines.push("\nAgents can now use $name tools.")
+        if r.cli.options.sync is .Some(sync) && !sync.suggestions.is_empty() {
+            lines.push("\nTry asking:")
+            for s in sync.suggestions { lines.push("  \"$s\"") }
+        }
+        write("\r\x1b[K")
+        write_line(std.text.join(lines, "\n"))
+    }
+    if !r.flags.full_output && !quiet { return }
+    let out = incur.Object.new()
+    out.put_str("name", name)
+    out.put_str("command", result.command)
+    out.put("agents", incur.Value.from_strs(result.agents))
+    write_line(incur.formatter.format(.Object(out), flag_format(r)))
+}
+
+/// Answers a shell's completion request. `argv` holds the words of the command line after `--`.
+priv fn complete(r: Runner, shell_name: str, argv: [str]) needs { incur.Host } {
+    let cli = r.cli.clone()
+    let .Some(shell) = incur.completions.Shell.from_name(shell_name) else { return }
+    let words = for i in 0..argv.len() { if argv[i] == "--" { break argv[i + 1..].to_vec() } } else { argv.to_vec() }
+    if words.is_empty() { return write(completion_scripts(cli, shell)) }
+    // The index is a JavaScript number: shells may send anything, and `slice` and element reads
+    // interpret it as JavaScript does.
+    let index = if std.sys.Env.var("_COMPLETE_INDEX") is .Some(raw) { incur.js.to_number(raw) } else { (words.len() - 1).to_f64() }
+    let cut_at = incur.js.relative_index(index, words.len())
+    let before = words_before(cli, words, cut_at, index)
+    let input = before.clone() ?? words[..cut_at].to_vec()
+    let at = input.len()
+    // Groups named before the cursor load so their commands complete. A source that fails to load
+    // completes nothing.
+    for word in input { try { cli.load(.Some(word.clone()))? } catch { incur.Error { .. } => return } }
+    input.append_cloned(words[cut_at..].to_vec())
+    let candidates = incur.completions.complete(completion_node(cli.commands, cli.root_command(), .None), input, at, cli.options.globals)
+    let current = if incur.js.element(words.len(), index) is .Some(i) { words[i].clone() } else { "" }
+    if before is .Some(typed) {
+        let commands: Vec<str> = [word.clone() for word in typed if !word.starts_with("-")]
+        if commands.len() <= 1 {
+            for b in BUILTINS {
+                if builtin_names(cli).contains(b.0) && b.0.starts_with(current) { add_candidate(mut candidates, b.0, b.1, b.0 != "completions") }
+            }
+        } else if commands.len() == 2 && incur.index_of(cli.commands, commands[1]).is_none() && find_builtin(cli, commands[1]) is .Some(builtin)
+            && builtin != "completions" && !current.starts_with("-") {
+            // A built-in group completes its own subcommands in place of root commands.
+            candidates = []
+            for s in subcommands(builtin) {
+                if s.name.starts_with(current) { add_candidate(mut candidates, s.name, s.description, false) }
+                for alias in s.aliases { if alias.starts_with(current) { add_candidate(mut candidates, alias, s.description, false) } }
+            }
+        }
+        // Built-in global flags, as help lists them for the active command.
+        if current.starts_with("-") {
+            for flag in incur.help.global_flags(incur.help.Options { root: commands.len() <= 1, ..help_options(r) }) {
+                for spelling in flag.0.split(", ") {
+                    let value = spelling.split(" ")[0].clone()
+                    if value.starts_with(current) { add_candidate(mut candidates, value, flag.1, false) }
+                }
+            }
+        }
+    }
+    let out = incur.completions.format(shell, candidates)
+    if !out.is_empty() { write(out) }
+}
+
+/// The words before the cursor without built-in and global flags, or `.None` when those are invalid.
+priv fn words_before(cli: incur.Cli, words: [str], cut_at: u64, index: f64) -> Option<Vec<str>> {
+    try {
+        let rest = extract_flags(words[..cut_at], config_flag(cli), cli.options.update.is_some())?.rest.clone()
+        // The word before the cursor may be a command's own `--version` option.
+        if incur.js.element(words.len(), index - 1.0) is .Some(i) && words[i] == "--version" { rest.push("--version") }
+        if cli.options.globals is .Some(ty) { rest = incur.parser.parse_globals(rest, ty)?.rest.clone() }
+        .Some(rest)
+    } catch { incur.Error { .. } => .None }
+}
+
+/// Adds a candidate unless one with its value exists.
+priv fn add_candidate(mut candidates: Vec<incur.completions.Candidate>, value: str, description: str, no_space: bool) {
+    for c in candidates { if c.value == value { return } }
+    candidates.push(incur.completions.Candidate { value: value.clone(), description: .Some(description.clone()), no_space })
+}
+
+/// Builds the completion tree of a command group.
+priv fn completion_node(commands: [incur.Named], root: Option<incur.Command>, description: Option<str>) -> incur.completions.Node {
+    let children: Vec<incur.completions.Child> = []
+    for named in commands {
+        let node = match lookup(commands, named.name) {
+            .Some(.Command(command)) => incur.completions.Node { description: command.get().description, options: command.get().options },
+            .Some(.Gateway(gateway)) => incur.completions.Node { description: gateway.get().description },
+            .Some(.Group(boxed)) => completion_node(boxed.get().commands, boxed.get().options.root, boxed.get().options.description),
+            _ => continue,
+        }
+        children.push(incur.completions.Child { name: named.name.clone(), node, alias: named.entry is .Alias(_) })
+    }
+    incur.completions.Node {
+        commands: .Some(children),
+        description: description.clone(),
+        options: if root is .Some(command) { command.options.clone() } else { .None },
+    }
+}

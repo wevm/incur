@@ -1,0 +1,8 @@
+/// Example CLIs. Run one with `blood run examples.NAME.main -- ARGS`.
+Package {
+    name: "examples"
+    deps: [
+        Dep { name: "incur", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Blood }
+    ]
+}

@@ -1,0 +1,111 @@
+/// Output encoding for every `--format`.
+namespace incur.formatter
+
+/// Formats a value. `null` formats as an empty string.
+pub fn format(value: incur.Value, format: incur.Format) -> str {
+    if value.is_null() { return "" }
+    match format {
+        .Json => {
+            // A string that holds JSON prints as that JSON.
+            if value is .Str(text) && (incur.js.trim(text).starts_with("{") || incur.js.trim(text).starts_with("[")) {
+                return try { incur.json.stringify_pretty(incur.json.parse(text)?) } catch { incur.json.SyntaxError { .. } => incur.json.stringify_pretty(value) }
+            }
+            incur.json.stringify_pretty(value)
+        }
+        .Jsonl => if value is .Array(items) { std.text.join([incur.json.stringify(item) for item in items], "\n") } else { incur.json.stringify(value) },
+        .Yaml => incur.yaml.stringify(json_data(value)),
+        .Md => markdown(json_data(value)),
+        .Toon => incur.toon.encode(json_data(value)),
+    }
+}
+
+/// Returns collections as JSON holds them, so non-finite numbers become `null` in every format.
+priv fn json_data(value: incur.Value) -> incur.Value {
+    if is_scalar(value) || !has_special_number(value) { return value.clone() }
+    incur.json.parse(incur.json.stringify(value)) ?? .Null
+}
+
+/// Whether a value holds a float that JSON changes: NaN, an infinity or negative zero.
+priv fn has_special_number(value: incur.Value) -> bool {
+    match value {
+        .Float(f) => !f.is_finite() || f == 0.0,
+        .Array(items) => items.any({ item => has_special_number(item) }),
+        .Object(object) => object.entries.any({ entry => has_special_number(entry.value) }),
+        _ => false,
+    }
+}
+
+priv fn is_scalar(value: incur.Value) -> bool { !value.is_array() && !value.is_object() }
+
+priv fn is_flat(object: incur.Object) -> bool { object.entries.all({ entry => is_scalar(entry.value) }) }
+
+/// Formats a value as Markdown: tables for flat objects and arrays of objects, and headed
+/// sections for nested objects.
+priv fn markdown(value: incur.Value) -> str {
+    if value is .Object(object) && !is_flat(object) {
+        let parts: Vec<str> = []
+        sections(object, "", mut parts)
+        return std.text.join(parts, "\n\n")
+    }
+    body(value)
+}
+
+/// Adds each entry of a nested object as a section headed by its dotted path.
+priv fn sections(object: incur.Object, prefix: str, mut parts: Vec<str>) {
+    for entry in object.entries {
+        let path = "$prefix${entry.key}"
+        if entry.value is .Object(nested) && !is_flat(nested) {
+            sections(nested, "$path.", mut parts)
+        } else {
+            parts.push("## $path\n\n${body(entry.value)}")
+        }
+    }
+}
+
+/// Renders a value without nested sections. Arrays that nest values print as compact JSON.
+priv fn body(value: incur.Value) -> str {
+    match value {
+        .Array(items) => {
+            if !items.is_empty() && items.all({ item => item.is_object() }) { return columnar_table(items) }
+            if items.all({ item => is_scalar(item) }) { incur.json.to_text(value) } else { incur.json.stringify(value) }
+        }
+        .Object(object) => table(["Key", "Value"], [[entry.key.clone(), incur.json.to_text(entry.value)] for entry in object.entries]),
+        _ => incur.json.to_text(value),
+    }
+}
+
+/// Renders an array of objects with a column for every key. Nested cells render as compact JSON.
+priv fn columnar_table(items: Vec<incur.Value>) -> str {
+    let keys: Set<str> = Set.new()
+    for item in items {
+        if item is .Object(object) {
+            for entry in object.entries { let _ = keys.insert(entry.key.clone()) }
+        }
+    }
+    let headers = keys.items_view().to_vec()
+    table(headers, [[cell(item, key) for key in headers] for item in items])
+}
+
+priv fn cell(item: incur.Value, key: str) -> str {
+    let .Some(value) = item.get_view(key) else { return "" }
+    match value {
+        .Null => "",
+        // Escape pipes so the JSON stays inside its cell.
+        .Array(_) | .Object(_) => incur.json.stringify(value).replace("|", "\\|"),
+        _ => incur.json.to_text(value),
+    }
+}
+
+/// Renders an aligned table.
+priv fn table(headers: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let widths = [incur.js.utf16_len(header) for header in headers]
+    for row in rows {
+        for i in 0..widths.len() { widths[i] = std.num.max(widths[i], incur.js.utf16_len(row[i])) }
+    }
+    let rules = std.text.join([std.text.repeat("-", width + 2) for width in widths], "|")
+    "${table_row(headers, widths)}\n|$rules|\n${std.text.join([table_row(row, widths) for row in rows], "\n")}"
+}
+
+priv fn table_row(cells: Vec<str>, widths: Vec<u64>) -> str {
+    "| ${std.text.join([incur.js.pad(cells[i], widths[i]) for i in 0..widths.len()], " | ")} |"
+}

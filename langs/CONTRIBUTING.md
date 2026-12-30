@@ -16,6 +16,9 @@ and exit code for the same invocation.
   prints `[{ stdout, stderr, exit }]` in case order, with `files` added for sandboxed cases. Ports
   run the same cases and compare. Durations such as `12ms` are normalized; sandboxed cases also
   normalize paths and timestamps. `run.ts <file>` runs another cases file.
+- [`_differential/compare.ts`](./_differential/compare.ts) compares a port that has no harness of its
+  own. Give it a program that serves one case per process, as `run.ts` describes under `INCUR_PORT`:
+  it runs every case with both and prints the ones that differ.
 - [`_differential/config/`](./_differential/config) holds config files the cases load, including
   invalid JSON on purpose. Cases without `sandbox` run with this directory's parent as the
   working directory.
@@ -114,6 +117,32 @@ node tools/unicode_tables.mjs > src/unicode.zig && zig fmt src/unicode.zig   # r
 
 `zig build test` also compiles every README program and checks its `# →` output.
 
+## Blood
+
+Requires Blood 0.0.26, pinned in `workspace.blood`, and Clang.
+
+```sh
+cd langs/blood
+blood check && blood lint                                        # lint exits 1 on warnings; advice may stay
+blood test                                                       # API and derive tests
+node scripts/readme.ts                                           # compiles README programs, checks `# →` output
+blood build incur_tests.differential.main -o /tmp/blood-cases    # serves one differential case per process
+cd ../.. && node --import tsx langs/_differential/compare.ts /tmp/blood-cases   # about 4 minutes
+```
+
+`incur/` is the library, `tests/` its tests and fixtures, and `examples/` the programs the README
+links.
+
+## Benchmarks
+
+`bench/ports.ts` builds the npm example of every port in release mode, checks that all of them print
+the same bytes, and reports time to first output, time to exit, CPU time, peak memory, and size. It
+runs on Linux with every port's toolchain on `PATH`; compare numbers only within one run.
+
+```sh
+node --import tsx bench/ports.ts --runs 200
+```
+
 ## Debugging
 
 - `INCUR_DIFFERENTIAL_DUMP=/tmp/failures.txt` writes every differing case to a file, in every port.
@@ -132,6 +161,7 @@ which publishes the same version once Main's checks have passed:
 - Rust: `incur-macros`, then `incur`, to crates.io (trusted publishing, environment `crates-io`).
 - Python: `incur-cli` (imported as `incur`) to PyPI (trusted publishing, environment `pypi`).
 - Zig: `incur-zig-<version>.tar.gz` of `langs/zig`, attached to the `incur@<version>` GitHub release.
+- Blood: nothing to publish. `blood pkg add` reads `langs/blood/incur` from the `incur@<version>` tag.
 
 Run the workflow by hand (Actions → Release Language Ports → Run workflow on `main`) to release the
 current version, for example after the one-time setup:

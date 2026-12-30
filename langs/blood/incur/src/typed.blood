@@ -1,0 +1,119 @@
+/// Conversion between Blood types and JSON values described by a schema, and CLIs declared as types.
+namespace incur
+
+/// A type with a schema: what commands accept as input and return as data. Derive it for structs and
+/// for enums whose variants have no fields.
+///
+/// A field without a default is required, unless its type is `Option`. `///` comments become
+/// descriptions. `@incur.Schema(..)` on a field takes the keys of `incur.typed.Attrs`.
+@deriver(
+    incur.typed.derive_schema,
+    attrs: incur.typed.Attrs,
+    uses: [incur.typed.field, incur.typed.object, incur.typed.one_of, incur.typed.member, incur.typed.put, incur.typed.chosen, incur.typed.default_of, incur.Object],
+)
+pub trait Schema {
+    /// Describes the values `decode` accepts.
+    fn describe() -> Type
+    /// Converts a value that passed validation against `describe`. `.Null` stands for an absent one.
+    fn decode(value: Value) -> Self
+    /// Converts to output data.
+    fn encode(value: Self) -> Value
+}
+
+/// Returns the schema of `T`.
+pub fn schema_of<T: Schema>() -> Type { Schema.describe<T>() }
+
+/// A CLI declared as a type: a struct is a command and an enum a group with one command per variant.
+///
+/// A struct's fields are the command's options, or with `@incur.Commands(arg: true)` its positional
+/// arguments and with `env: true` its environment variables. A variant without a payload is a
+/// command without input. A variant with one holds another declared type, such as
+/// `Install(Install)`, and nested enums are nested groups. Commands are named after the variant in
+/// kebab-case, options and arguments after the field in camelCase, and environment variables in
+/// SCREAMING_SNAKE_CASE. `///` comments become descriptions.
+@deriver(
+    incur.typed.derive_commands,
+    attrs: incur.typed.Attrs,
+    uses: [
+        incur.Schema, incur.typed.field, incur.typed.default_of, incur.typed.member, incur.typed.set_root, incur.typed.child, incur.typed.mount,
+        incur.typed.enters, incur.typed.rest, incur.Cli,
+    ],
+)
+pub trait Commands {
+    /// Adds the declared commands to a CLI: a struct as its root command.
+    fn declare(mut cli: Cli)
+    /// Reads the command a run entered. `path` is the resolved path below this type.
+    fn read(c: Context, path: str) -> Self
+}
+
+impl Schema for Value {
+    fn describe() -> Type { Type.unknown() }
+    fn decode(value: Value) -> Value { value.clone() }
+    fn encode(value: Value) -> Value { value.clone() }
+}
+
+impl Schema for str {
+    fn describe() -> Type { Type.string() }
+    fn decode(value: Value) -> str { if value is .Str(s) { s.clone() } else { "" } }
+    fn encode(value: str) -> Value { .Str(value.clone()) }
+}
+
+impl Schema for bool {
+    fn describe() -> Type { Type.boolean() }
+    fn decode(value: Value) -> bool { value is .Bool(true) }
+    fn encode(value: bool) -> Value { .Bool(value) }
+}
+
+impl Schema for f64 {
+    fn describe() -> Type { Type.number() }
+    fn decode(value: Value) -> f64 { value.as_f64() ?? 0.0 }
+    fn encode(value: f64) -> Value { .Float(value) }
+}
+
+impl Schema for i64 {
+    fn describe() -> Type { incur.typed.integer(std.i64.MIN, std.i64.MAX) }
+    fn decode(value: Value) -> i64 { incur.typed.int_of(value) }
+    fn encode(value: i64) -> Value { .Int(value) }
+}
+
+impl Schema for i32 {
+    fn describe() -> Type { incur.typed.integer(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()) }
+    fn decode(value: Value) -> i32 { incur.typed.int_of(value).to_i32() }
+    fn encode(value: i32) -> Value { .Int(value.to_i64()) }
+}
+
+impl Schema for u64 {
+    fn describe() -> Type { incur.typed.integer(0, std.i64.MAX) }
+    fn decode(value: Value) -> u64 { incur.typed.int_of(value).to_u64() }
+    fn encode(value: u64) -> Value { if value > std.i64.MAX.to_u64() { .BigInt("${value}") } else { .Int(value.to_i64()) } }
+}
+
+impl Schema for u32 {
+    fn describe() -> Type { incur.typed.integer(0, std.u32.MAX.to_i64()) }
+    fn decode(value: Value) -> u32 { incur.typed.int_of(value).to_u32() }
+    fn encode(value: u32) -> Value { .Int(value.to_i64()) }
+}
+
+impl Schema for u16 {
+    fn describe() -> Type { incur.typed.integer(0, std.u16.MAX.to_i64()) }
+    fn decode(value: Value) -> u16 { incur.typed.int_of(value).to_u16() }
+    fn encode(value: u16) -> Value { .Int(value.to_i64()) }
+}
+
+impl Schema for u8 {
+    fn describe() -> Type { incur.typed.integer(0, std.u8.MAX.to_i64()) }
+    fn decode(value: Value) -> u8 { incur.typed.int_of(value).to_u8() }
+    fn encode(value: u8) -> Value { .Int(value.to_i64()) }
+}
+
+impl<T: Schema> Schema for Option<T> {
+    fn describe() -> Type { Type { optional: true, ..Schema.describe<T>() } }
+    fn decode(value: Value) -> Option<T> { if value is .Null { .None } else { .Some(Schema.decode(value)) } }
+    fn encode(value: Option<T>) -> Value { if value is .Some(v) { Schema.encode(v) } else { .Null } }
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn describe() -> Type { Type.array(Schema.describe<T>()) }
+    fn decode(value: Value) -> Vec<T> { if value is .Array(items) { [Schema.decode(item) for item in items] } else { [] } }
+    fn encode(value: Vec<T>) -> Value { .Array([Schema.encode(item) for item in value]) }
+}

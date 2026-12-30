@@ -1,0 +1,340 @@
+/// `JSON.stringify` output, and `JSON.parse` with V8's error messages.
+namespace incur.json
+
+/// A JSON syntax error with V8's message.
+@derive(Eq, Show)
+pub struct SyntaxError { message: str }
+
+/// Serializes a value as `JSON.stringify(value)` does.
+pub fn stringify(value: incur.Value) -> str {
+    let out: str = ""
+    write(value, "", "", mut out)
+    out
+}
+
+/// Serializes a value as `JSON.stringify(value, null, 2)` does.
+pub fn stringify_pretty(value: incur.Value) -> str {
+    let out: str = ""
+    write(value, "  ", "", mut out)
+    out
+}
+
+/// Writes JSON, indenting nested values by `step` unless it is empty.
+priv fn write(value: incur.Value, step: str, indent: str, mut out: str) {
+    match value {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(i) => out.push_i64(i),
+        .BigInt(digits) => out.push(digits),
+        .Float(f) => out.push(if f.is_finite() { incur.js.number_to_str(f) } else { "null" }),
+        .Str(text) => quote(text, mut out),
+        .Array(items) => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            let inner = "$indent$step"
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                break_line(step, inner, mut out)
+                write(items[i], step, inner, mut out)
+            }
+            break_line(step, indent, mut out)
+            out.push("]")
+        }
+        .Object(object) => {
+            if object.is_empty() {
+                out.push("{}")
+                return
+            }
+            let inner = "$indent$step"
+            out.push("{")
+            for i in 0..object.entries.len() {
+                if i > 0 { out.push(",") }
+                break_line(step, inner, mut out)
+                quote(object.entries[i].key, mut out)
+                out.push(if step.is_empty() { ":" } else { ": " })
+                write(object.entries[i].value, step, inner, mut out)
+            }
+            break_line(step, indent, mut out)
+            out.push("}")
+        }
+    }
+}
+
+priv fn break_line(step: str, indent: str, mut out: str) {
+    if !step.is_empty() {
+        out.push("\n")
+        out.push(indent)
+    }
+}
+
+/// Appends a JSON string literal with `JSON.stringify` escaping.
+pub fn quote(text: str, mut out: str) {
+    out.push("\"")
+    for c in text.chars() {
+        let scalar: u32 = c
+        match scalar {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            0x08 => out.push("\\b"),
+            0x0c => out.push("\\f"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            low if low < 0x20 => {
+                out.push("\\u00")
+                out.push(if low < 0x10 { "0" } else { "1" })
+                out.push(hex(low % 16))
+            }
+            _ => out.push_char(c),
+        }
+    }
+    out.push("\"")
+}
+
+priv fn hex(digit: u32) -> str {
+    let i = digit.to_u64()
+    "0123456789abcdef"[i..i + 1]
+}
+
+/// Formats a value as `String(value)` does.
+pub fn to_text(value: incur.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .BigInt(digits) => digits.clone(),
+        .Float(f) => incur.js.number_to_str(f),
+        .Str(text) => text.clone(),
+        .Array(items) => std.text.join([if item.is_null() { "" } else { to_text(item) } for item in items], ","),
+        .Object(_) => "[object Object]",
+    }
+}
+
+/// Reorders object keys as JavaScript objects store them: integer-like keys first in ascending
+/// order, then other keys in insertion order. Applies recursively.
+pub fn normalize(move value: incur.Value) -> incur.Value {
+    match move value {
+        .Array(items) => {
+            let out: Vec<incur.Value> = Vec.with_capacity(items.len())
+            for item in move items { out.push(normalize(item)) }
+            .Array(out)
+        }
+        .Object(object) => .Object(order_keys(move object)),
+        other => other,
+    }
+}
+
+priv fn order_keys(move object: incur.Object) -> incur.Object {
+    let indices: Vec<incur.Property> = []
+    let rest: Vec<incur.Property> = []
+    let incur.Object { entries } = move object
+    for entry in move entries {
+        let incur.Property { key, value } = move entry
+        let next = incur.Property { key: move key, value: normalize(move value) }
+        if incur.js.array_index(next.key).is_some() { indices.push(next) } else { rest.push(next) }
+    }
+    if indices.is_empty() { return incur.Object { entries: rest } }
+    indices.sort_by { a, b => (incur.js.array_index(a.key) ?? 0).cmp(incur.js.array_index(b.key) ?? 0) }
+    indices.append_move(move rest)
+    incur.Object { entries: indices }
+}
+
+/// Parses JSON text as `JSON.parse` does, with object keys in JavaScript order. Unpaired
+/// surrogates, which a Blood `str` cannot hold, become U+FFFD.
+pub fn parse(source: str) -> incur.Value fails { SyntaxError } {
+    let p = Parser { units: std.utf16.utf8_to_utf16(source) }
+    let value = p.value()?
+    p.whitespace()
+    if !p.at_end() {
+        let message = if p.digit() { "Unexpected number in JSON" } else { "Unexpected non-whitespace character after JSON" }
+        fail p.located(message)
+    }
+    normalize(move value)
+}
+
+/// A JSON parser over UTF-16 code units that reports failures the way V8 does.
+priv struct Parser { units: Vec<u16>, pos: u64 = 0 }
+
+/// The code unit at the cursor, or 0 at the end.
+priv fn Parser.peek(p: Parser) -> u16 { if p.pos < p.units.len() { p.units[p.pos] } else { 0 } }
+
+priv fn Parser.at_end(p: Parser) -> bool { p.pos >= p.units.len() }
+
+priv fn Parser.digit(p: Parser) -> bool { p.peek() >= '0' && p.peek() <= '9' }
+
+priv fn Parser.digits(mut p: Parser) { while p.digit() { p.pos += 1 } }
+
+/// Advances past `unit` when it is next.
+priv fn Parser.take(mut p: Parser, unit: u16) -> bool {
+    if p.at_end() || p.peek() != unit { return false }
+    p.pos += 1
+    true
+}
+
+priv fn Parser.whitespace(mut p: Parser) {
+    while !p.at_end() && (p.peek() == ' ' || p.peek() == '\t' || p.peek() == '\n' || p.peek() == '\r') { p.pos += 1 }
+}
+
+/// A failure located at the cursor.
+priv fn Parser.located(p: Parser, text: str) -> SyntaxError {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..p.pos {
+        if p.units[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    SyntaxError { message: "$text at position ${p.pos} (line $line column ${p.pos - start + 1})" }
+}
+
+/// A failure for an unexpected code unit at the cursor.
+priv fn Parser.unexpected(p: Parser) -> SyntaxError {
+    let len = p.units.len()
+    if p.pos >= len { return SyntaxError { message: "Unexpected end of JSON input" } }
+    let token = incur.js.slice_utf16(p.units, p.pos, p.pos + 1)
+    let from = if len < 21 || p.pos < 10 { 0 } else { p.pos - 10 }
+    let to = if len < 21 { len } else { std.num.min(p.pos + 10, len) }
+    let before = if from > 0 { "..." } else { "" }
+    let after = if to < len { "..." } else { "" }
+    let context = incur.js.slice_utf16(p.units, from, to)
+    SyntaxError { message: "Unexpected token '$token', $before\"$context\"$after is not valid JSON" }
+}
+
+priv fn Parser.value(mut p: Parser) -> incur.Value fails { SyntaxError } {
+    p.whitespace()
+    if p.at_end() { fail p.unexpected() }
+    match p.peek() {
+        '{' => p.object()?,
+        '[' => p.array()?,
+        '"' => .Str(p.string()?),
+        't' => p.literal("true", .Bool(true))?,
+        'f' => p.literal("false", .Bool(false))?,
+        'n' => p.literal("null", .Null)?,
+        _ => {
+            if p.digit() || p.peek() == '-' { p.number()? } else { fail p.unexpected() }
+        }
+    }
+}
+
+priv fn Parser.literal(mut p: Parser, word: str, move value: incur.Value) -> incur.Value fails { SyntaxError } {
+    let bytes: [u8] = word
+    for b in bytes {
+        if !p.take(b.to_u16()) { fail p.unexpected() }
+    }
+    move value
+}
+
+priv fn Parser.object(mut p: Parser) -> incur.Value fails { SyntaxError } {
+    p.pos += 1
+    p.whitespace()
+    let out = incur.Object.new()
+    if p.take('}') { return .Object(out) }
+    let first = true
+    while true {
+        if p.at_end() || p.peek() != '"' {
+            fail p.located(if first { "Expected property name or '}' in JSON" } else { "Expected double-quoted property name in JSON" })
+        }
+        first = false
+        let key = p.string()?
+        p.whitespace()
+        if !p.take(':') { fail p.located("Expected ':' after property name in JSON") }
+        let value = p.value()?
+        out.put(key, move value)
+        p.whitespace()
+        if p.take('}') { return .Object(out) }
+        if !p.take(',') { fail p.located("Expected ',' or '}' after property value in JSON") }
+        p.whitespace()
+    }
+    .Object(out)
+}
+
+priv fn Parser.array(mut p: Parser) -> incur.Value fails { SyntaxError } {
+    p.pos += 1
+    p.whitespace()
+    let items: Vec<incur.Value> = []
+    if p.take(']') { return .Array(items) }
+    while true {
+        items.push(p.value()?)
+        p.whitespace()
+        if p.take(']') { return .Array(items) }
+        if !p.take(',') { fail p.located("Expected ',' or ']' after array element in JSON") }
+    }
+    .Array(items)
+}
+
+priv fn Parser.string(mut p: Parser) -> str fails { SyntaxError } {
+    p.pos += 1
+    let out: Vec<u16> = []
+    while !p.at_end() {
+        let unit = p.peek()
+        if unit == '"' {
+            p.pos += 1
+            return std.utf16.utf16_to_utf8_lossy(out)
+        }
+        if unit < 0x20 { fail p.located("Bad control character in string literal in JSON") }
+        if unit == '\\' {
+            p.pos += 1
+            out.push(p.escape()?)
+        } else {
+            out.push(unit)
+            p.pos += 1
+        }
+    }
+    fail p.located("Unterminated string in JSON")
+}
+
+/// Decodes the escape after a backslash.
+priv fn Parser.escape(mut p: Parser) -> u16 fails { SyntaxError } {
+    let unit = p.peek()
+    if unit == 'u' {
+        let code: u16 = 0
+        for _ in 0..4 {
+            p.pos += 1
+            let next = p.peek()
+            let digit = if next < 0x80 { incur.js.hex_digit(next.to_u8()) } else { Option<u64>.None }
+            let .Some(nibble) = digit else { fail p.located("Bad Unicode escape in JSON") }
+            code = code * 16 + nibble.to_u16()
+        }
+        p.pos += 1
+        return code
+    }
+    let decoded: u16 = match unit {
+        '"' | '\\' | '/' => unit,
+        'b' => 0x08,
+        'f' => 0x0c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        _ => fail p.located("Bad escaped character in JSON"),
+    }
+    p.pos += 1
+    decoded
+}
+
+priv fn Parser.number(mut p: Parser) -> incur.Value fails { SyntaxError } {
+    let start = p.pos
+    if p.take('-') && !p.digit() { fail p.located("No number after minus sign in JSON") }
+    if !p.take('0') { p.digits() }
+    let integer = true
+    if p.take('.') {
+        integer = false
+        if !p.digit() { fail p.located("Unterminated fractional number in JSON") }
+        p.digits()
+    }
+    if p.take('e') || p.take('E') {
+        integer = false
+        if !p.take('+') { let _ = p.take('-') }
+        if !p.digit() { fail p.located("Exponent part is missing a number in JSON") }
+        p.digits()
+    }
+    let text = incur.js.slice_utf16(p.units, start, p.pos)
+    // JavaScript has no negative zero integer, so `-0` is a float.
+    if integer && text != "-0" {
+        return try { .Int(std.num.parse_i64(text)?) } catch { std.Overflow | std.Malformed { .. } => .BigInt(text) }
+    }
+    .Float(std.num.parse_f64(text) ?? 0.0)
+}

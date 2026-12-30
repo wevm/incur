@@ -1,0 +1,21 @@
+/// Contract tests for the network layer.
+namespace examples.network
+
+test "a reply keeps its status, headers and body" {
+    let headers = http.ClientHeaders.new()
+    headers.append("X-Kind", "pet")?
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Post, .Exact { path: "/pets" }, 201, headers, std.bytes.of_str("{\"id\":1}")))) } {
+        let reply = execute(incur.http.Request { method: "POST", url: "https://example.com/pets", body: .Some("{}") })?
+        assert reply.status == 201
+        assert reply.headers.get("x-kind") == .Some("pet")
+        assert reply.body == "{\"id\":1}"
+    }
+}
+
+test "every failure reports as a failed fetch" {
+    provide { http.Client.Stub(.empty()) } {
+        for request in [incur.http.Request { url: "https://example.com" }, incur.http.Request { method: "BREW", url: "https://example.com" }] {
+            assert (try execute(request)).is_err()
+        }
+    }
+}

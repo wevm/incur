@@ -1,0 +1,666 @@
+/// YAML output as the `yaml` npm package writes it, and frontmatter parsing.
+///
+/// Columns and folds count UTF-16 code units, as the JavaScript implementation does.
+namespace incur.yaml
+
+/// The column that long lines fold at.
+priv const LINE_WIDTH: u64 = 80
+
+/// The least content a folded line keeps, however deep its indentation.
+priv const MIN_CONTENT_WIDTH: u64 = 20
+
+/// How the current node is written.
+@derive(Copy)
+priv struct Style {
+    /// Whether the scalar is a mapping key.
+    key: bool = false
+    /// Spaces before the lines of the node.
+    indent: u64 = 0
+    /// Columns already used on the scalar's first line.
+    used: Option<u64> = Option<u64>.None
+    /// Whether long lines fold.
+    folds: bool = true
+}
+
+/// How a repeated node is written.
+@derive(Copy)
+priv enum Mark { Anchor(u64), Alias(u64) }
+
+/// Serializes a value as `yaml.stringify(value)` does.
+pub fn stringify(value: incur.Value) -> str { "${node(value, Style {}, "", Map.new())}\n" }
+
+/// Serializes a value without folding long lines, as the `lineWidth: 0` option does.
+pub fn stringify_unfolded(value: incur.Value) -> str { "${node(value, Style { folds: false }, "", Map.new())}\n" }
+
+/// Serializes an OpenAPI document generated from a CLI, writing repeated schemas once with an
+/// anchor (`&a1`) and then as aliases (`*a1`). Other values serialize as `stringify` does.
+///
+/// JavaScript repeats a schema when several places hold the same object. A generated document does
+/// that only across the paths of one command, which differ in their trailing `{argument}`s.
+pub fn stringify_aliased(value: incur.Value) -> str { "${node(value, Style {}, "", repeated_schemas(value))}\n" }
+
+/// Finds the schemas that the paths of one command share. Returns their marks by location: the
+/// keys and indices that lead to them, each after a newline.
+priv fn repeated_schemas(document: incur.Value) -> Map<str, Mark> {
+    let marks: Map<str, Mark> = Map.new()
+    let first: Map<str, str> = Map.new()
+    let count: u64 = 0
+    let .Some(found) = document.get_view("paths") else { return marks }
+    let .Object(paths) = found else { return marks }
+    for path in paths.entries {
+        let .Object(methods) = path.value else { continue }
+        let command = if path.key == "/" { "" } else { path.key[..path.key.find("/{") ?? path.key.len()].clone() }
+        for method in methods.entries {
+            for place in schema_places(method.value) {
+                let .Some(schema) = child_at(method.value, place.1) else { continue }
+                let shown = incur.json.stringify(schema)
+                // A command without an output schema gets a new `{}` for every path.
+                if place.0 == "data" && shown == "{}" { continue }
+                let owner = "${method.key} $command ${place.0} $shown"
+                let location = "\npaths\n${path.key}\n${method.key}\n${place.1}"
+                let .Some(origin) = first.get_cloned(owner) else {
+                    first.insert(owner, location)
+                    continue
+                }
+                let number = if marks.get_cloned(origin) is .Some(.Anchor(n)) { n } else { count + 1 }
+                count = std.num.max(count, number)
+                marks.insert(origin, .Anchor(number))
+                marks.insert(location, .Alias(number))
+            }
+        }
+    }
+    marks
+}
+
+/// Lists where an operation holds the schemas of its command, in document order, each with a name
+/// that is the same in every path of the command.
+priv fn schema_places(operation: incur.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if operation.get_view("parameters") is .Some(list) && list is .Array(parameters) {
+        for i in 0..parameters.len() {
+            out.push(("${parameters[i].get_str("in") ?? ""} ${parameters[i].get_str("name") ?? ""}", "parameters\n$i\nschema"))
+        }
+    }
+    out.push(("body", "requestBody\ncontent\napplication/json\nschema"))
+    out.push(("data", "responses\n200\ncontent\napplication/json\nschema\nproperties\ndata"))
+    out
+}
+
+/// Borrows the value that newline-separated keys and indices lead to.
+priv fn child_at(value: incur.Value, location: str) -> Option<view incur.Value> {
+    let end = location.find("\n") ?? location.len()
+    let key: view str = location[..end]
+    let found: Option<view incur.Value> = .None
+    if value is .Array(items) {
+        let i = incur.js.array_index(key) ?? items.len()
+        if i < items.len() { found = .Some(items[i]) }
+    } else {
+        found = value.get_view(key)
+    }
+    let .Some(child) = found else { return .None }
+    if end == location.len() { .Some(child) } else { child_at(child, location[end + 1..]) }
+}
+
+/// Writes any node. `at` is its location, which only matters when there are `marks`.
+priv fn node(value: incur.Value, style: Style, at: str, marks: Map<str, Mark>) -> str {
+    let plain = unmarked(value, style, at, marks)
+    match marks.get_cloned(at) {
+        .None => plain,
+        .Some(.Alias(n)) => "*a$n",
+        .Some(.Anchor(n)) => if plain == "{}" || plain == "[]" { "&a$n $plain" } else { "&a$n\n${incur.js.spaces(style.indent)}$plain" },
+    }
+}
+
+priv fn unmarked(value: incur.Value, style: Style, at: str, marks: Map<str, Mark>) -> str {
+    let lines: Vec<str> = []
+    match value {
+        .Str(text) => return scalar(text, style),
+        .Float(f) => return number(f),
+        .Array(items) => {
+            if items.is_empty() { return "[]" }
+            let inner = Style { indent: style.indent + 2, used: .None, ..style }
+            for i in 0..items.len() { lines.push("- ${node(items[i], inner, if marks.is_empty() { "" } else { "$at\n$i" }, marks)}") }
+        }
+        .Object(object) => {
+            if object.is_empty() { return "{}" }
+            for entry in object.entries { lines.push(pair(entry, style, if marks.is_empty() { "" } else { "$at\n${entry.key}" }, marks)) }
+        }
+        _ => return incur.json.to_text(value),
+    }
+    std.text.join(lines, "\n${incur.js.spaces(style.indent)}")
+}
+
+priv fn number(value: f64) -> str {
+    if value.is_nan() { return ".nan" }
+    if value.is_infinite() { return if value > 0.0 { ".inf" } else { "-.inf" } }
+    if value == 0.0 && 1.0 / value < 0.0 { "-0" } else { incur.js.number_to_str(value) }
+}
+
+priv fn pair(entry: incur.Property, style: Style, at: str, marks: Map<str, Mark>) -> str {
+    let indent = style.indent + 2
+    let key = scalar(entry.key, Style { key: true, indent, ..style })
+    // Keys longer than 1024 characters need explicit `? key` syntax.
+    if incur.js.utf16_len(key) > 1024 {
+        return "? $key\n${incur.js.spaces(style.indent)}: ${node(entry.value, Style { key: false, indent, used: .None, ..style }, at, marks)}"
+    }
+    let collection = entry.value.is_array() || entry.value.is_object()
+    let used = if collection { Option<u64>.None } else { Option<u64>.Some(incur.js.utf16_len(key) + 2) }
+    let value = node(entry.value, Style { key: false, indent, used, ..style }, at, marks)
+    // Block collections start on their own line; an anchor, alias or empty one stays on the key's.
+    let inline = value == "{}" || value == "[]" || value.starts_with("&") || value.starts_with("*")
+    if collection && !inline { return "$key:\n${incur.js.spaces(indent)}$value" }
+    if value.starts_with("\n") { "$key:$value" } else { "$key: $value" }
+}
+
+/// Whether a string matches `/^(%|---|\.\.\.)/m`, where JavaScript starts a line after any of its
+/// line terminators.
+priv fn has_document_marker(text: str) -> bool {
+    for marker in ["%", "---", "..."] {
+        if text.starts_with(marker) { return true }
+        for end in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            if text.contains("$end$marker") { return true }
+        }
+    }
+    false
+}
+
+/// Writes a string: plain when YAML allows it, as a block when it has several lines, and in
+/// quotes otherwise.
+priv fn scalar(text: str, style: Style) -> str {
+    for c in text.chars() {
+        let scalar: u32 = c
+        if scalar < 0x20 && scalar != '\t' && scalar != '\n' || scalar >= 0x7f && scalar < 0xa0 { return double_quoted(text, style) }
+    }
+    if text.contains("\n") { return if style.key { quoted(text, style) } else { block(text, style) } }
+    if needs_quotes(text) { return quoted(text, style) }
+    if has_document_marker(text) {
+        if style.indent == 0 { return block(text, style) }
+        if style.key && style.indent == 2 { return quoted(text, style) }
+    }
+    if is_other_type(text) { return quoted(text, style) }
+    fold_flow(std.utf16.utf8_to_utf16(text), style, style.indent, .Flow)
+}
+
+/// Whether indicators or white space forbid writing a single line without quotes.
+priv fn needs_quotes(text: str) -> bool {
+    if text.is_empty() { return false }
+    let first = text[..text.floor_char_boundary(1)]
+    if !first.is_empty() && "\t ,[]{}#&*!|>'\"%@`".contains(first) { return true }
+    if text == "-" || text == "?" || text.starts_with("- ") || text.starts_with("-\t") || text.starts_with("? ") || text.starts_with("?\t") { return true }
+    text.contains(": ") || text.contains(":\t") || text.contains(" #") || text.contains("\t#") || text.ends_with("\t") || text.ends_with(" ") || text.ends_with(":")
+}
+
+/// Whether every byte passes and there is at least one.
+priv fn consists_of(text: str, pass: u8 -> bool) -> bool { !text.is_empty() && text.skip_bytes(0, pass) == text.len() }
+
+/// Whether plain text would read as null, a boolean or a number under the core schema.
+priv fn is_other_type(text: str) -> bool {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE" | ".nan" | ".NaN" | ".NAN" => return true,
+        _ => {}
+    }
+    if text.starts_with("0o") { return consists_of(text[2..], { b => b >= '0' && b <= '7' }) }
+    if text.starts_with("0x") { return consists_of(text[2..], { b => incur.js.hex_digit(b).is_some() }) }
+    let start: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    let unsigned: view str = text[start..]
+    if unsigned == ".inf" || unsigned == ".Inf" || unsigned == ".INF" { return true }
+    // What remains is decimal: `1`, `1.`, `.5` and `1.5`, each with an optional exponent.
+    consists_of(unsigned, { b => incur.js.is_digit(b) || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' }) && !incur.js.to_number(unsigned).is_nan()
+        && !unsigned.starts_with("+") && !unsigned.starts_with("-")
+}
+
+priv fn quoted(text: str, style: Style) -> str {
+    if !text.contains("\"") || text.contains("'") || text.contains("\n") { return double_quoted(text, style) }
+    fold_flow(std.utf16.utf8_to_utf16("'$text'"), style, quoted_indent(text, style), .Flow)
+}
+
+/// The indentation of a quoted or block scalar's lines.
+priv fn quoted_indent(text: str, style: Style) -> u64 { if style.indent == 0 && has_document_marker(text) { 2 } else { style.indent } }
+
+priv fn push_ascii(mut units: Vec<u16>, text: str) {
+    let bytes: [u8] = text
+    for b in bytes { units.push(b.to_u16()) }
+}
+
+/// The code unit at an index, or 0 outside the text.
+priv fn unit_at(units: [u16], i: i64) -> u16 { if i >= 0 && i.to_u64() < units.len() { units[i.to_u64()] } else { 0 } }
+
+/// Writes a double-quoted scalar: JSON with YAML's shorter escapes, and line breaks when it is
+/// long enough.
+priv fn double_quoted(text: str, style: Style) -> str {
+    let json: str = ""
+    incur.json.quote(text, mut json)
+    let units = std.utf16.utf8_to_utf16(json)
+    let indent = quoted_indent(text, style)
+    let out: Vec<u16> = []
+    let i: i64 = 0
+    while unit_at(units, i) != 0 {
+        let escape = unit_at(units, i + 1)
+        if unit_at(units, i) != '\\' {
+            // A space before a line break is escaped, since folding would drop it.
+            if unit_at(units, i) == ' ' && escape == '\\' && unit_at(units, i + 2) == 'n' { out.push('\\') }
+            out.push(unit_at(units, i))
+            i += 1
+        } else if escape == 'u' {
+            // JSON escapes control characters as `\u00XX`.
+            let code = incur.js.slice_utf16(units, i.to_u64() + 4, i.to_u64() + 6)
+            push_ascii(mut out, match code {
+                "00" => "\\0",
+                "07" => "\\a",
+                "0b" => "\\v",
+                "1b" => "\\e",
+                _ => "\\x$code",
+            })
+            i += 6
+        } else if escape != 'n' || style.key || unit_at(units, i + 2) == '"' || units.len() < 40 {
+            out.push('\\')
+            out.push(escape)
+            i += 2
+        } else {
+            // Folding removes the first line break.
+            push_ascii(mut out, "\n\n")
+            while unit_at(units, i + 2) == '\\' && unit_at(units, i + 3) == 'n' && unit_at(units, i + 4) != '"' {
+                out.push('\n')
+                i += 2
+            }
+            push_ascii(mut out, incur.js.spaces(indent))
+            if unit_at(units, i + 2) == ' ' { out.push('\\') }
+            i += 2
+        }
+    }
+    fold_flow(out, style, indent, .Quoted)
+}
+
+/// Writes a block scalar: `>` with folded lines, or `|` when every line fits or some cannot fold.
+priv fn block(text: str, style: Style) -> str {
+    let last = text.rskip_bytes(text.len(), { b => b == ' ' || b == '\t' })
+    if last > 0 && last < text.len() && text.byte(last - 1) == '\n' { return quoted(text, style) }
+    let indent = quoted_indent(text, style)
+    let margin = incur.js.spaces(indent)
+
+    // Trailing white space decides the chomping indicator.
+    let body_end = text.rskip_bytes(text.len(), { b => b == ' ' || b == '\t' || b == '\n' })
+    let chomp = if !text[body_end..].contains("\n") {
+        "-"
+    } else if body_end == 0 || (text.find_from("\n", body_end) ?? 0) + 1 != text.len() {
+        "+"
+    } else {
+        ""
+    }
+    let end_len = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let breaks = std.num.max(text.rskip_bytes(end_len, { b => b == '\n' }), body_end)
+    let end = "${after_breaks(text[body_end..breaks], margin)}${text[breaks..end_len]}"
+
+    // Leading spaces need an indentation indicator.
+    let body: view str = text[..body_end]
+    let lead = body.skip_bytes(0, { b => b == ' ' || b == '\n' })
+    let start_len = body.rskip_bytes(lead, { b => b == ' ' })
+    let start = after_breaks(body[..start_len], margin)
+    let indicator = if !body[..lead].contains(" ") { "" } else if indent == 0 { "1" } else { "2" }
+    let content: view str = body[start_len..]
+
+    if style.folds && has_long_line(text, indent) {
+        // Folding turns single line breaks into spaces, so they double, except around lines with
+        // more indentation.
+        let doubled = after_breaks(keep_indented(after_breaks(content, "\n")), margin)
+        let units = std.utf16.utf8_to_utf16("$start$doubled$end")
+        let folds = find_folds(units, indent, .Some(style.indent), .Block)
+        if !folds.overflow { return ">$indicator$chomp\n$margin${fold_at(units, folds, indent)}" }
+    }
+    "|$indicator$chomp\n$margin$start${after_breaks(content, margin)}$end"
+}
+
+/// Inserts text after every run of line breaks.
+priv fn after_breaks(text: str, insert: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let stop = text.find_from("\n", at) ?? text.len()
+        let next = text.skip_bytes(stop, { b => b == '\n' })
+        out.push(text[at..next])
+        if next > stop { out.push(insert) }
+        at = next
+    }
+    out
+}
+
+/// Undoes doubled line breaks around lines that start with white space, as
+/// `.replace(/(?:^|\n)([\t ].*)(?:([\n\t ]*)\n(?![\n\t ]))?/g, '$1$2')` does.
+priv fn keep_indented(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        while start < text.len() {
+            let indented = text.byte(start) == ' ' || text.byte(start) == '\t'
+            if indented && (start == 0 || start > at && text.byte(start - 1) == '\n') { break }
+            start += 1
+        }
+        if start == text.len() {
+            out.push(text[at..])
+            break
+        }
+        if start > 0 { out.push(text[at..start - 1]) }
+        // `.` stops at JavaScript line terminators.
+        let end = start
+        while end < text.len() && text.byte(end) != '\n' && text.byte(end) != '\r' {
+            if text.matches_at(end, "\u{2028}") || text.matches_at(end, "\u{2029}") { break }
+            end += 1
+        }
+        out.push(text[start..end])
+        at = end
+        // Blank lines stay when another line follows them.
+        let next = text.skip_bytes(end, { b => b == ' ' || b == '\t' || b == '\n' })
+        if next > end && text.byte(next - 1) == '\n' {
+            out.push(text[end..next - 1])
+            at = next
+        }
+    }
+    out
+}
+
+/// Whether a line of a block scalar is too long. Text that fits after some line counts as short.
+priv fn has_long_line(text: str, indent: u64) -> bool {
+    let limit = LINE_WIDTH.to_i64() - indent.to_i64()
+    let left = incur.js.utf16_len(text).to_i64()
+    for line in std.text.split(text, "\n") {
+        if left <= limit { return false }
+        let len = incur.js.utf16_len(line).to_i64()
+        if len > limit { return true }
+        left -= len + 1
+    }
+    false
+}
+
+/// What kind of scalar folds.
+@derive(Copy, Eq)
+priv enum Fold {
+    /// A block scalar.
+    Block
+    /// A plain or single-quoted scalar.
+    Flow
+    /// A double-quoted scalar, which can also fold inside words after a backslash.
+    Quoted
+}
+
+/// Where a text folds.
+priv struct Folds {
+    /// Each fold's position, and whether it splits a word.
+    points: Vec<(u64, bool)> = []
+    /// Whether some line has no place to fold.
+    overflow: bool = false
+}
+
+priv fn fold_flow(units: Vec<u16>, style: Style, indent: u64, kind: Fold) -> str {
+    let folds = if style.key || !style.folds { Folds {} } else { find_folds(units, indent, style.used, kind) }
+    fold_at(units, folds, indent)
+}
+
+/// Finds the spaces where long lines fold, as `foldFlowLines` does.
+priv fn find_folds(units: Vec<u16>, indent: u64, used: Option<u64>, kind: Fold) -> Folds {
+    let folds = Folds {}
+    let margin = indent.to_i64()
+    let width = LINE_WIDTH.to_i64()
+    let step = std.num.max(1 + MIN_CONTENT_WIDTH.to_i64(), 1 + width - margin)
+    if units.len().to_i64() <= step { return folds }
+    let end = width - margin
+    if used is .Some(columns) {
+        if columns > LINE_WIDTH - MIN_CONTENT_WIDTH { folds.points.push((0, false)) } else { end = width - columns.to_i64() }
+    }
+    let split: Option<i64> = .None
+    let prev: u16 = 0
+    let escape_start: i64 = -1
+    let escape_end: i64 = -1
+    let i: i64 = -1
+    if kind == .Block {
+        i = skip_indented(units, i, margin)
+        if i != -1 { end = i + step }
+    }
+    while true {
+        i += 1
+        let unit = unit_at(units, i)
+        if unit == 0 { break }
+        if kind == .Quoted && unit == '\\' {
+            escape_start = i
+            i += if unit_at(units, i + 1) == 'x' { 3 } else { 1 }
+            escape_end = i
+        }
+        if unit == '\n' {
+            if kind == .Block { i = skip_indented(units, i, margin) }
+            end = i + margin + step
+            split = .None
+        } else {
+            if unit == ' ' && !is_blank(prev) && !is_blank(unit_at(units, i + 1)) { split = .Some(i) }
+            if i >= end {
+                if split is .Some(at) {
+                    folds.points.push((at.to_u64(), false))
+                    end = at + step
+                    split = .None
+                } else if kind == .Quoted {
+                    // White space at the end may stretch past the width.
+                    while prev == ' ' || prev == '\t' {
+                        prev = unit
+                        i += 1
+                        unit = unit_at(units, i)
+                    }
+                    // The fold leaves the escape before it whole.
+                    let at = std.num.max(if i > escape_end + 1 { i - 2 } else { escape_start - 1 }, 0)
+                    folds.points.push((at.to_u64(), true))
+                    end = at + step
+                } else {
+                    folds.overflow = true
+                }
+            }
+        }
+        prev = unit
+    }
+    folds
+}
+
+/// Whether a code unit is white space or the end of the text.
+priv fn is_blank(unit: u16) -> bool { unit == ' ' || unit == '\n' || unit == '\t' || unit == 0 }
+
+/// Skips the lines after `from` that have more indentation than a block scalar, which do not
+/// fold. Returns the index of the last line break skipped.
+priv fn skip_indented(units: Vec<u16>, from: i64, margin: i64) -> i64 {
+    let i = from
+    let end = from
+    let start = from + 1
+    let unit = unit_at(units, start)
+    while unit == ' ' || unit == '\t' {
+        i += 1
+        if i <= start + margin {
+            unit = unit_at(units, i)
+            continue
+        }
+        while unit_at(units, i) != '\n' && unit_at(units, i) != 0 { i += 1 }
+        end = i
+        start = i + 1
+        unit = unit_at(units, start)
+    }
+    end
+}
+
+/// Breaks a text at its folds.
+priv fn fold_at(units: Vec<u16>, folds: Folds, indent: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for point in folds.points {
+        let (fold, splits_word) = point
+        if splits_word {
+            out.push(incur.js.slice_utf16(units, at, fold + 1))
+            out.push("\\")
+        } else {
+            out.push(incur.js.slice_utf16(units, at, fold))
+        }
+        out.push("\n${incur.js.spaces(indent)}")
+        // The space at a fold becomes the line break. A fold at 0 comes before the text.
+        at = if fold == 0 { 0 } else { fold + 1 }
+    }
+    out.push(incur.js.slice_utf16(units, at, units.len()))
+    out
+}
+
+/// Parses the YAML frontmatter of a Markdown document, the text between a leading `---` line and
+/// the next line starting with `---`, or returns `.None` without one.
+///
+/// Supports what skill frontmatter uses: top-level `key: value` pairs whose values are plain,
+/// quoted, literal (`|`) or folded (`>`) scalars, with comments and blank lines. Plain scalars
+/// resolve with the core schema and nested collections become null. Fails on lines that are not
+/// pairs.
+pub fn parse_frontmatter(content: str) -> Option<incur.Value> fails { incur.json.SyntaxError } {
+    let lines = [line.trim_bytes({ b => b == '\r' }) for line in content.split("\n")]
+    if lines[0] != "---" { return .None }
+    let close: u64 = 2
+    while close < lines.len() && !lines[close].starts_with("---") { close += 1 }
+    if close >= lines.len() { return .None }
+    let out = incur.Object.new()
+    let i: u64 = 1
+    while i < close {
+        let line = lines[i].clone()
+        i += 1
+        if incur.js.trim(line).is_empty() || line.starts_with("#") { continue }
+        let colon = line.find(": ") ?? if line.ends_with(":") { line.len() - 1 } else { line.len() }
+        if colon == line.len() || is_indented(line) { fail incur.json.SyntaxError { message: "Expected a key and a value: $line" } }
+        // The value continues on the indented and blank lines that follow.
+        let rest: Vec<str> = []
+        while i < close && (incur.js.trim(lines[i]).is_empty() || is_indented(lines[i])) {
+            rest.push(lines[i].clone())
+            i += 1
+        }
+        // The last line break belongs to the closing line.
+        if i == close && !rest.is_empty() && rest[rest.len() - 1].is_empty() { rest.truncate(rest.len() - 1) }
+        out.put(unquote(incur.js.trim(line[..colon]).to_owned())?, pair_value(incur.js.trim(line[colon + 1..]).to_owned(), rest)?)
+    }
+    .Some(.Object(out))
+}
+
+priv fn is_indented(line: str) -> bool { line.starts_with(" ") || line.starts_with("\t") }
+
+/// Parses the value of a pair from the rest of its line and its continuation lines.
+priv fn pair_value(value: str, rest: Vec<str>) -> incur.Value fails { incur.json.SyntaxError } {
+    if value.starts_with("|") || value.starts_with(">") { return .Str(parse_block(value, rest)) }
+    // A key without a value on its line holds a nested collection, or null.
+    if value.is_empty() || value.starts_with("#") || value.starts_with("[") || value.starts_with("{") { return .Null }
+    // A line break is a space, and each empty line a newline.
+    let text = value.clone()
+    let blank: u64 = 0
+    for line in rest {
+        let part = incur.js.trim(line)
+        if part.is_empty() {
+            blank += 1
+            continue
+        }
+        text.push(if blank == 0 { " " } else { std.text.repeat("\n", blank) })
+        text.push(part)
+        blank = 0
+    }
+    if text.starts_with("\"") || text.starts_with("'") { return .Str(unquote(text)?) }
+    let plain = incur.js.trim(text[..text.find(" #") ?? text.len()]).to_owned()
+    if plain.contains(": ") || plain.starts_with("@") || plain.starts_with("`") || plain.starts_with("%") {
+        fail incur.json.SyntaxError { message: "Invalid plain scalar: $plain" }
+    }
+    resolve(plain)
+}
+
+/// Reads a plain scalar with the core schema.
+priv fn resolve(text: str) -> incur.Value {
+    if !is_other_type(text) { return .Str(text.clone()) }
+    match std.text.ascii_lower_str(text) {
+        "true" => .Bool(true),
+        "false" => .Bool(false),
+        ".nan" => .Float(std.f64.NAN),
+        ".inf" | "+.inf" => .Float(std.f64.INFINITY),
+        "-.inf" => .Float(std.f64.NEG_INFINITY),
+        "" | "~" | "null" => .Null,
+        _ => .Float(incur.js.to_number(text)),
+    }
+}
+
+/// Removes the quotes of a quoted scalar, or returns plain text as it is.
+priv fn unquote(text: str) -> str fails { incur.json.SyntaxError } {
+    if !text.starts_with("\"") && !text.starts_with("'") { return text.clone() }
+    let bad = incur.json.SyntaxError { message: "Invalid quoted scalar: $text" }
+    let single = text.starts_with("'")
+    if text.len() < 2 || !text.ends_with(if single { "'" } else { "\"" }) { fail bad }
+    let inner = text[1..text.len() - 1].clone()
+    if single {
+        // A quote inside single quotes is doubled.
+        if inner.replace("''", "").contains("'") { fail bad }
+        return inner.replace("''", "'")
+    }
+    let out = ""
+    let at: u64 = 0
+    while at < inner.len() {
+        let stop = inner.skip_bytes(at, { b => b != '\\' && b != '"' })
+        out.push(inner[at..stop])
+        at = stop
+        if at == inner.len() { break }
+        if inner.byte(at) == '"' || at + 1 == inner.len() { fail bad }
+        match inner.byte(at + 1) {
+            'n' => out.push("\n"),
+            't' => out.push("\t"),
+            'u' => {
+                let code: u32 = 0
+                for i in at + 2..at + 6 {
+                    let digit = if i < inner.len() { incur.js.hex_digit(inner.byte(i)) } else { Option<u64>.None }
+                    let .Some(nibble) = digit else { fail bad }
+                    code = code * 16 + nibble.to_u32()
+                }
+                let .Some(c) = std.text.Char.check(code) else { fail bad }
+                out.push_char(c)
+                at += 4
+            }
+            _ => {
+                // Any other escaped character stands for itself.
+                let escaped = std.text.decode_char(inner, at + 1)
+                out.push_char(escaped.c)
+                at += incur.js.scalar_len(escaped.c) - 1
+            }
+        }
+        at += 2
+    }
+    out
+}
+
+/// Parses a literal (`|`) or folded (`>`) block scalar with its indentation and chomping
+/// indicators.
+priv fn parse_block(header: str, lines: Vec<str>) -> str {
+    let end = lines.len()
+    while end > 0 && leading_spaces(lines[end - 1]) == lines[end - 1].len() { end -= 1 }
+    let first: u64 = 0
+    while first < end && leading_spaces(lines[first]) == lines[first].len() { first += 1 }
+    let indent = if first == end { 0 } else { leading_spaces(lines[first]) }
+    let bytes: [u8] = header
+    for b in bytes {
+        if incur.js.is_digit(b) { indent = (b - '0').to_u64() }
+        if b == '#' { break }
+    }
+
+    let out = std.text.repeat("\n", first)
+    let breaks: u64 = 0
+    let previous_normal = false
+    for i in first..end {
+        let text: view str = lines[i][std.num.min(indent, leading_spaces(lines[i]))..]
+        if text.is_empty() {
+            breaks += 1
+            continue
+        }
+        // Folding turns one line break between two lines without more indentation into a space.
+        let normal = !is_indented(text)
+        let folds = header.starts_with(">") && previous_normal && normal
+        if folds && breaks == 0 {
+            out.push(" ")
+        } else {
+            out.push(std.text.repeat("\n", if i == first || folds { breaks } else { breaks + 1 }))
+        }
+        out.push(text)
+        previous_normal = normal
+        breaks = 0
+    }
+    if first < end && !header.contains("-") { out.push("\n") }
+    if header.contains("+") { out.push(std.text.repeat("\n", lines.len() - end)) }
+    out
+}
+
+priv fn leading_spaces(line: str) -> u64 { line.skip_bytes(0, { b => b == ' ' }) }

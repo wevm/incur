@@ -1,0 +1,1005 @@
+/// Commands generated from OpenAPI documents.
+namespace incur.openapi
+
+/// An OpenAPI document.
+pub enum Spec {
+    /// The document as JSON text.
+    Json(str)
+    /// The parsed document.
+    Document(incur.Value)
+    /// A URL to fetch the document from, absolute or relative to a hosted source.
+    Url(str)
+}
+
+/// An operation offered to `Config.include`.
+pub struct Operation {
+    /// The lowercase method.
+    pub method: str
+    /// The path template.
+    pub path: str
+    /// The operation object from the document, with references resolved.
+    pub operation: incur.Value
+}
+
+/// How operations map to command names.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// One command per operation, named after its `operationId`.
+    Operation
+    /// Commands nested by path segments and method.
+    Namespace
+}
+
+/// Which versioned paths to keep.
+@derive(Copy, Eq)
+pub enum Versions {
+    /// Every version.
+    All
+    /// Only the latest version of each path.
+    Latest
+}
+
+/// A description for a generated group.
+pub struct Group {
+    /// The space-separated group path.
+    pub path: str
+    /// The description.
+    pub description: str
+}
+
+/// How OpenAPI operations become commands.
+pub struct Config {
+    /// Whether schemas omit descriptions and examples.
+    pub compact: bool = false
+    /// Request headers forwarded from `Server.handle` requests.
+    pub forward_headers: Vec<str> = []
+    /// Group descriptions.
+    pub groups: Vec<Group> = []
+    /// Returns whether an operation becomes a command.
+    pub include: Option<fn(Operation) -> bool> = .None
+    /// How operations map to command names.
+    pub mode: Mode = Mode.Operation
+    /// Whether security schemes become options.
+    pub security: bool = true
+    /// Which versioned paths to keep.
+    pub versions: Versions = Versions.All
+}
+
+/// What a generated command needs to call its operation.
+pub struct Call {
+    /// Where requests go.
+    pub source: incur.fetch.Source
+    /// A path prefix for every request.
+    pub base_path: str
+    /// Headers copied from the request the command runs in.
+    pub forward_headers: Vec<str>
+    /// The uppercase method.
+    pub method: str
+    /// The path template.
+    pub path: str
+    /// Arguments that fill the template.
+    pub path_params: Vec<str>
+    /// Options sent in the query.
+    pub query_params: Vec<str>
+    /// Options sent in the JSON body.
+    pub body_keys: Vec<str>
+    /// Options sent as headers.
+    pub headers: Vec<HeaderParam>
+}
+
+/// An option sent as a header.
+pub struct HeaderParam {
+    /// The header name.
+    pub name: str
+    /// The option name.
+    pub option: str
+    /// The description.
+    pub description: str
+    /// Whether the option is required.
+    pub required: bool = false
+    /// The OpenAPI parameter, or an empty object for a security scheme.
+    pub parameter: incur.Value = incur.Value.Object(incur.Object {})
+}
+
+/// An operation of the document.
+priv struct Route {
+    pub method: str
+    pub operation: incur.Value
+    pub path: str
+    /// The path that names the command, without its version segment for `Versions.Latest`.
+    pub route: str
+}
+
+/// Generates commands on `group` from a document. Requests go to `source`, below `base_path`.
+pub fn generate(mut group: incur.Cli, spec: Spec, source: incur.fetch.Source, base_path: Option<str>, config: Config) needs { incur.Fetch } fails { incur.Error } {
+    let document = load(spec, source)?
+    let active: Vec<str> = []
+    let resolved = dereference(document, document, mut active)?
+    let routes = routes_of(resolved, config)
+    if config.versions == .Latest { routes = latest_versions(routes) }
+    let names = [segment_names(r.route) for r in routes]
+    for i in 0..routes.len() {
+        if config.compact { routes[i].operation = compact_operation(routes[i].operation) }
+        let segments: Vec<Segment> = if config.mode == .Operation { [operation_name(routes[i])] } else { namespace_path(routes, names, i) }
+        let command = command_of(resolved, routes[i], source, base_path, config)
+        set_command(mut group, segments, move command)
+    }
+    for g in config.groups { describe_group(mut group, std.text.split_whitespace(g.path), g.description) }
+}
+
+/// Reads the document.
+priv fn load(spec: Spec, source: incur.fetch.Source) -> incur.Value needs { incur.Fetch } fails { incur.Error } {
+    match spec {
+        .Document(value) => value.clone(),
+        .Json(text) => try { incur.json.parse(text)? } catch { e => fail incur.Error.new("Invalid OpenAPI document: ${e.message}") },
+        .Url(url) => {
+            let request = incur.http.Request { url: document_url(url, source)? }
+            let response = try { incur.Fetch.send(request)? } catch { incur.FetchFailed {} => fail incur.Error.new("fetch failed") }
+            if !response.is_ok() { fail incur.Error.new("Failed to fetch OpenAPI spec from $url: ${response.status}") }
+            try { incur.json.parse(response.body)? } catch { e => fail incur.Error.new(e.message) }
+        }
+    }
+}
+
+/// Resolves a document URL against a hosted source.
+priv fn document_url(url: str, source: incur.fetch.Source) -> str fails { incur.Error } {
+    if incur.http.Url.parse(url) is .Some(absolute) { return absolute.to_text() }
+    let .Hosted(hosted) = source else { fail incur.Error.new("Relative OpenAPI spec URL requires a fetch URL base: $url") }
+    let .Some(base) = incur.http.Url.parse(hosted.url) else { fail incur.Error.new("Invalid URL") }
+    let directory = if base.path.ends_with("/") { base.path.clone() } else { "${base.path}/" }
+    incur.http.Url { path: directory, ..base.clone() }.resolve(url)
+}
+
+/// Resolves local `$ref` pointers. A reference inside its own target resolves to an empty schema.
+priv fn dereference(value: incur.Value, root: incur.Value, mut active: Vec<str>) -> incur.Value fails { incur.Error } {
+    match value {
+        .Array(items) => {
+            let out: Vec<incur.Value> = []
+            for item in items { out.push(dereference(item, root, mut active)?) }
+            .Array(out)
+        }
+        .Object(object) => {
+            if object.get_view("$$ref") is .Some(.Str(ref)) && ref.starts_with("#") {
+                if active.contains(ref) { return incur.Value.empty_object() }
+                active.push(ref.clone())
+                let out = dereference(resolve_pointer(root, ref)?, root, mut active)?
+                active.truncate(active.len() - 1)
+                return out
+            }
+            let out = incur.Object.new()
+            for entry in object.entries { out.entries.push(incur.Property { key: entry.key.clone(), value: dereference(entry.value, root, mut active)? }) }
+            .Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Resolves a JSON Pointer such as `#/components/schemas/User`.
+priv fn resolve_pointer(root: incur.Value, pointer: str) -> incur.Value fails { incur.Error } {
+    if pointer == "#" || pointer == "#/" { return root.clone() }
+    let current = root.clone()
+    let parts = pointer.split("/")
+    for i in 1..parts.len() {
+        // `~1` is `/` and `~0` is `~`.
+        let key = parts[i].replace("~1", "/").replace("~0", "~")
+        let next: Option<incur.Value> = match current {
+            .Array(items) => items.get_cloned(incur.js.array_index(key) ?? items.len()),
+            .Object(object) => if object.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None },
+            _ => fail incur.Error.new("Cannot resolve $$ref \"$pointer\": path segment \"$key\" not found"),
+        }
+        let .Some(found) = next else { fail incur.Error.new("Cannot resolve $$ref \"$pointer\": \"$key\" not found") }
+        current = found
+    }
+    current
+}
+
+/// Lists the operations `Config.include` keeps, in document order.
+priv fn routes_of(document: incur.Value, config: Config) -> Vec<Route> {
+    let out: Vec<Route> = []
+    let .Some(.Object(paths)) = document.get_view("paths") else { return out }
+    for path in paths.entries {
+        let .Object(methods) = path.value else { continue }
+        for method in methods.entries {
+            if !(method.key is "delete" | "get" | "head" | "options" | "patch" | "post" | "put" | "trace") { continue }
+            let operation = if method.value.is_object() { method.value.clone() } else { incur.Value.empty_object() }
+            if config.include is .Some(include) && !include(Operation { method: method.key.clone(), path: path.key.clone(), operation: operation.clone() }) { continue }
+            out.push(Route { method: method.key.clone(), operation, path: path.key.clone(), route: path.key.clone() })
+        }
+    }
+    out
+}
+
+/// Keeps the highest version of each operation. Paths that differ only in parameter names are one
+/// operation, and unversioned paths count as version 0.
+priv fn latest_versions(routes: Vec<Route>) -> Vec<Route> {
+    let out: Vec<Route> = []
+    let keys: Vec<str> = []
+    let versions: Vec<u64> = []
+    for given in routes {
+        let version: u64 = 0
+        let route = given.path.clone()
+        if given.path.starts_with("/v") {
+            let end = given.path.skip_bytes(2, { b => incur.js.is_digit(b) })
+            if end > 2 && (end == given.path.len() || given.path.byte(end) == '/') {
+                version = std.num.parse_u64(given.path[2..end]) ?? std.u64.MAX
+                route = if end == given.path.len() { "/" } else { given.path[end..].clone() }
+            }
+        }
+        let key = "${given.method} ${path_shape(route)}"
+        let entry = Route { route, ..given.clone() }
+        if keys.find_index({ k => k == key }) is .Some(at) {
+            if version > versions[at] {
+                out[at] = move entry
+                versions[at] = version
+            }
+            continue
+        }
+        keys.push(key)
+        versions.push(version)
+        out.push(entry)
+    }
+    out
+}
+
+/// Returns a path with its parameter names removed.
+priv fn path_shape(path: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let open = path.find_from("{", at) ?? path.len()
+        let close = path.find_from("}", open) ?? path.len()
+        if close == path.len() { break }
+        out.push(path[at..open + 1])
+        out.push("}")
+        at = close + 1
+    }
+    out.push(path[at..])
+    out
+}
+
+/// A segment of a command path.
+priv struct Segment { pub name: str, pub description: Option<str> = .None }
+
+/// Splits a path into parameter names and literal segments.
+priv fn path_names(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        out.push(if part.starts_with("{") && part.ends_with("}") { part[1..part.len() - 1].clone() } else { part.clone() })
+    }
+    out
+}
+
+/// Replaces each run of characters outside `[\w.-]` with `-`.
+priv fn clean_name(name: str) -> str {
+    let out = ""
+    let in_run = false
+    let bytes: [u8] = name
+    for b in bytes {
+        let keep = is_word(b) || b == '.' || b == '-'
+        if b < 0x80 && keep { out.push_byte(b) } else if !in_run { out.push("-") }
+        in_run = !keep
+    }
+    out
+}
+
+/// The command names of a path in namespace mode.
+priv fn segment_names(path: str) -> Vec<str> { [clean_name(name) for name in path_names(path)] }
+
+/// The command path of an operation in namespace mode. `names` holds the names of every route.
+priv fn namespace_path(routes: Vec<Route>, names: Vec<Vec<str>>, index: u64) -> Vec<Segment> {
+    let given = routes[index]
+    let segments: Vec<Segment> = []
+    for name in path_names(given.route) {
+        let description: Option<str> = .None
+        for p in parameters(given.operation, "path") {
+            if p.get_str("name") == .Some(name.clone()) {
+                description = incur.non_empty(p.get_str("description"))
+                break
+            }
+        }
+        segments.push(Segment { name: clean_name(name), description })
+    }
+    if segments.is_empty() { return [Segment { name: "root" }, Segment { name: given.method.clone() }] }
+    let last = segments.len() - 1
+    if segments[last].description.is_none() { segments[last].description = incur.non_empty(summary_of(given.operation)) }
+    // A path that leads to others, or that has several methods, is a group of methods.
+    let needs_method = false
+    for i in 0..routes.len() {
+        if i != index && routes[i].route == given.route { needs_method = true }
+        if names[i].len() > names[index].len() && names[i].view_of()[..names[index].len()].eq(names[index]) { needs_method = true }
+    }
+    if needs_method { segments.push(Segment { name: given.method.clone() }) }
+    segments
+}
+
+/// The command name of an operation: its `operationId`, or its method and path.
+priv fn operation_name(given: Route) -> Segment {
+    let fallback = "${given.method}_${given.path.replace("/", "_").replace("{", "_").replace("}", "_")}"
+    Segment { name: given.operation.get_str("operationId") ?? fallback }
+}
+
+priv fn summary_of(operation: incur.Value) -> Option<str> {
+    let summary = operation.get_str("summary")
+    if summary.is_some() { summary } else { operation.get_str("description") }
+}
+
+/// The parameters of an operation at a location: `path`, `query` or `header`.
+priv fn parameters(operation: incur.Value, location: str) -> Vec<incur.Value> {
+    let out: Vec<incur.Value> = []
+    let .Some(.Array(list)) = operation.get_view("parameters") else { return out }
+    for p in list {
+        if p.get_view("in") is .Some(.Str(given)) && given == location { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn name_of(parameter: incur.Value) -> str { parameter.get_str("name") ?? "" }
+
+/// Converts a parameter schema, defaulting to a string.
+priv fn param_schema(parameter: incur.Value) -> incur.json_schema.Schema {
+    if parameter.get_view("schema") is .Some(given) && !(given is .Null | .Bool(false)) { return incur.json_schema.convert(given.to_owned()) }
+    incur.json_schema.convert(typed("string"))
+}
+
+/// Returns the header options of security requirements: `apiKey` headers and HTTP basic or bearer
+/// authorization.
+priv fn security_headers(document: incur.Value, operation: incur.Value) -> Vec<HeaderParam> {
+    let out: Vec<HeaderParam> = []
+    let own = operation.get_view("security")
+    let .Some(.Array(requirements)) = if own.is_some() { own } else { document.get_view("security") } else { return out }
+    for requirement in requirements {
+        let .Object(names) = requirement else { continue }
+        for entry in names.entries {
+            let .Some(scheme) = path_view(document, ["components", "securitySchemes", entry.key.clone()]) else { continue }
+            let description = scheme.get_str("description")
+            match scheme.get_str("type") ?? "" {
+                "apiKey" => {
+                    let name = name_of(scheme)
+                    if name.is_empty() || (scheme.get_str("in") ?? "") != "header" { continue }
+                    out.push(HeaderParam { name: name.clone(), option: "", description: description ?? "$name header" })
+                }
+                "http" => {
+                    if !(std.text.ascii_lower_str(scheme.get_str("scheme") ?? "") is "basic" | "bearer") { continue }
+                    out.push(HeaderParam { name: "authorization", option: "", description: description ?? "${entry.key} authorization header" })
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Borrows the value at a path of keys.
+priv fn path_view(value: incur.Value, keys: [str]) -> Option<incur.Value> {
+    let current = value.clone()
+    for key in keys {
+        let .Some(next) = current.get_view(key) else { return .None }
+        current = next.to_owned()
+    }
+    .Some(current)
+}
+
+/// Lists header options: each header once, under a name that query parameters and body properties
+/// leave free.
+priv fn header_options(document: incur.Value, operation: incur.Value, security: bool, move used: Vec<str>) -> Vec<HeaderParam> {
+    let candidates: Vec<HeaderParam> = []
+    for p in parameters(operation, "header") {
+        let name = name_of(p)
+        let description = p.get_str("description") ?? "$name header"
+        candidates.push(HeaderParam { name, option: "", description, required: p.get_view("required") is .Some(.Bool(true)), parameter: p.clone() })
+    }
+    if security { candidates.append_move(security_headers(document, operation)) }
+    let out: Vec<HeaderParam> = []
+    let seen: Vec<str> = []
+    for candidate in candidates {
+        let name = incur.js.lower(candidate.name)
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        let option = free_name(name, used)
+        used.push(option.clone())
+        out.push(HeaderParam { option, ..candidate.clone() })
+    }
+    out
+}
+
+/// Returns the name, `header-<name>` or `header-<name>-<n>`, whichever is free first.
+priv fn free_name(name: str, used: Vec<str>) -> str {
+    if !used.contains(name) { return name.clone() }
+    let candidate = "header-$name"
+    let index: u64 = 2
+    while used.contains(candidate) {
+        candidate = "header-$name-$index"
+        index += 1
+    }
+    candidate
+}
+
+/// Builds the command of one operation.
+priv fn command_of(document: incur.Value, given: Route, source: incur.fetch.Source, base_path: Option<str>, config: Config) -> incur.Command {
+    let operation = given.operation.clone()
+    let args: Vec<incur.Field> = []
+    for p in parameters(operation, "path") {
+        let s = param_schema(p)
+        if incur.non_empty(p.get_str("description")) is .Some(text) { s = s.describe(text) }
+        put_field(mut args, name_of(p), s.coerce_if_needed().to_type())
+    }
+    let options: Vec<incur.Field> = []
+    let query_params: Vec<str> = []
+    for p in parameters(operation, "query") {
+        let s = param_schema(p)
+        if !(p.get_view("required") is .Some(.Bool(true))) { s = s.optional() }
+        if incur.non_empty(p.get_str("description")) is .Some(text) { s = s.describe(text) }
+        query_params.push(name_of(p))
+        put_field(mut options, name_of(p), s.coerce_if_needed().to_type())
+    }
+    let body = body_fields(path_view(operation, ["requestBody", "content", "application/json", "schema"]) ?? .Null)
+    let body_keys = [entry.key.clone() for entry in body.properties.entries]
+    for entry in body.properties.entries {
+        let s = incur.json_schema.convert(entry.value)
+        if !body.required.contains(entry.key) { s = s.optional() }
+        put_field(mut options, entry.key, s.to_type())
+    }
+    let used = query_params.clone()
+    used.append_cloned(body_keys)
+    let headers = header_options(document, operation, config.security, move used)
+    for header in headers {
+        let s = param_schema(header.parameter)
+        if !header.required { s = s.optional() }
+        put_field(mut options, header.option, s.describe(header.description).coerce_if_needed().to_type())
+    }
+    let summary = incur.non_empty(operation.get_str("summary")) ?? ""
+    let description = incur.non_empty(operation.get_str("description")) ?? ""
+    // Help keeps the short summary; MCP tools surface the full prose.
+    let prose = !summary.is_empty() && !description.is_empty() && summary != description
+    incur.Command {
+        run: .Operation(Box.new(Call {
+            source: source.clone(),
+            base_path: base_path.clone() ?? "",
+            forward_headers: config.forward_headers.clone(),
+            method: std.text.ascii_upper_str(given.method),
+            path: given.path.clone(),
+            path_params: [f.name.clone() for f in args],
+            query_params,
+            body_keys,
+            headers,
+        })),
+        args: if args.is_empty() { .None } else { .Some(incur.Type.object(args)) },
+        options: if options.is_empty() { .None } else { .Some(incur.Type.object(options)) },
+        description: summary_of(operation),
+        mcp: .Some(incur.Tool {
+            description: if prose { .Some("$summary\n\n$description") } else { .None },
+            annotations_json: .Some(annotations(given.method)),
+        }),
+    }
+}
+
+/// The MCP annotations of a method.
+priv fn annotations(method: str) -> incur.Value {
+    let read_only = method is "get" | "head" | "options" | "trace"
+    let out = incur.Object.new()
+    out.put("destructiveHint", .Bool(!read_only))
+    out.put("idempotentHint", .Bool(read_only || method == "delete" || method == "put"))
+    out.put("openWorldHint", .Bool(true))
+    out.put("readOnlyHint", .Bool(read_only))
+    .Object(out)
+}
+
+/// Sets a field, replacing one with the same name in place.
+priv fn put_field(mut fields: Vec<incur.Field>, name: str, move ty: incur.Type) {
+    for i in 0..fields.len() {
+        if fields[i].name == name {
+            fields[i].ty = move ty
+            return
+        }
+    }
+    fields.push(incur.Field.new(name, move ty))
+}
+
+/// Takes out the group with a name, for the caller to change and return with `put_back`. Until
+/// then, the last entry stands at its position.
+priv fn take_group(mut group: incur.Cli, name: str) -> Option<(u64, incur.Cli)> {
+    let .Some(at) = incur.index_of(group.commands, name) else { return .None }
+    if !(group.commands[at].entry is .Group(_)) { return .None }
+    let named = group.commands.swap_remove(at) catch { NotFound => return .None }
+    let incur.Named { entry, .. } = move named
+    match move entry {
+        .Group(child) => .Some((at, child.take())),
+        _ => .None,
+    }
+}
+
+/// Returns a group to the position `take_group` reported.
+priv fn put_back(mut group: incur.Cli, at: u64, move child: incur.Cli) {
+    group.commands.push(incur.Named { name: child.name.clone(), entry: .Group(Box.new(move child)) })
+    let last = group.commands.len() - 1
+    if at < last { group.commands.swap(at, last) }
+}
+
+/// Places a command at a path, creating groups along the way.
+priv fn set_command(mut group: incur.Cli, segments: [Segment], move command: incur.Command) {
+    let name = segments[0].name.clone()
+    if segments.len() == 1 {
+        group.command(name, move command)
+        return
+    }
+    let .Some((at, child)) = take_group(mut group, name) else {
+        let created = incur.Cli.new(name, incur.Options { description: segments[0].description.clone(), sync: .None, update: .None })
+        set_command(mut created, segments[1..], move command)
+        group.put(name, .Group(Box.new(move created)))
+        return
+    }
+    if child.options.description.is_none() { child.options.description = segments[0].description.clone() }
+    set_command(mut child, segments[1..], move command)
+    put_back(mut group, at, move child)
+}
+
+/// Applies a configured description to an existing generated group.
+priv fn describe_group(mut group: incur.Cli, path: [str], description: str) {
+    if path.is_empty() { return }
+    let .Some((at, child)) = take_group(mut group, path[0]) else { return }
+    if path.len() == 1 { child.options.description = .Some(description.clone()) } else { describe_group(mut child, path[1..], description) }
+    put_back(mut group, at, move child)
+}
+
+/// Sends a generated command's request and returns the response data.
+pub fn run(call: Call, mut c: incur.Context) -> incur.Outcome needs { incur.Fetch } {
+    let input = incur.fetch.Input { method: call.method.clone() }
+    let path = "${call.base_path}${call.path}"
+    for name in call.path_params {
+        if c.args.get_view(name) is .Some(value) {
+            let placeholder = "{$name}"
+            let at = path.find(placeholder) ?? path.len()
+            if at < path.len() { path = "${path[..at]}${incur.json.to_text(value)}${path[at + placeholder.len()..]}" }
+        }
+    }
+    input.path = path
+    for name in call.query_params {
+        if c.options.get_view(name) is .Some(value) { input.query.set(name, incur.json.to_text(value)) }
+    }
+    let body = incur.Object.new()
+    for key in call.body_keys {
+        if c.options.get_view(key) is .Some(value) { body.put(key, value.to_owned()) }
+    }
+    if !body.is_empty() { input.body = .Some(incur.json.stringify(.Object(body))) }
+    for header in call.headers {
+        if c.options.get_view(header.option) is .Some(value) { input.headers.set(header.name, incur.json.to_text(value).trim()) }
+    }
+    if c.request is .Some(incoming) {
+        for name in call.forward_headers {
+            if input.headers.get(name).is_some() { continue }
+            if incoming.headers.get(name) is .Some(value) { input.headers.set(name, value.to_owned()) }
+        }
+    }
+    let request = incur.fetch.build_request(input)
+    // A base path and a path can join to `//`, which names no host.
+    if incur.http.Url.parse(request.url).is_none() { return .Failure(incur.Error.new("Invalid URL")) }
+    let sent = try { incur.fetch.send(call.source, request)? } catch { incur.FetchFailed {} => return .Failure(incur.Error.new("fetch failed")) }
+    let data = incur.fetch.parse_body(sent.body)
+    if sent.is_ok() { return .Data { value: .Some(data), cta: .None } }
+    let e = incur.fetch.parse_error(data, sent.status)
+    .Failure(incur.Error { code: e.get_str("code") ?? "", message: e.get_str("message") ?? "" })
+}
+
+/// Strips examples, oversized patterns, and date and time formats from parameter and body schemas.
+priv fn compact_operation(operation: incur.Value) -> incur.Value {
+    let .Object(given) = operation else { return operation.clone() }
+    let out = given.clone()
+    if given.get_view("parameters") is .Some(.Array(list)) {
+        out.put("parameters", .Array([with_path(p, ["schema"], { s => compact_schema(s) }) for p in list]))
+    }
+    with_path(.Object(out), ["requestBody", "content", "application/json", "schema"], { s => compact_schema(s) })
+}
+
+/// Returns a value with the one at a path of keys replaced, when it exists.
+priv fn with_path(value: incur.Value, keys: [str], change: fn(incur.Value) -> incur.Value) -> incur.Value {
+    if keys.is_empty() { return change(value) }
+    let .Object(given) = value else { return value.clone() }
+    let .Some(nested) = given.get_view(keys[0]) else { return value.clone() }
+    let out = given.clone()
+    out.put(keys[0], with_path(nested.to_owned(), keys[1..], change))
+    .Object(out)
+}
+
+/// The number of UTF-16 units above which `Config.compact` drops a pattern.
+priv const PATTERN_LIMIT: u64 = 100
+
+/// Returns a schema without `example`, `examples`, long patterns, and the `date`, `date-time`,
+/// `duration` and `time` formats, recursively.
+priv fn compact_schema(value: incur.Value) -> incur.Value {
+    let .Object(given) = value else { return value.clone() }
+    let out = incur.Object.new()
+    for entry in given.entries {
+        match entry.key {
+            "example" | "examples" => continue,
+            "pattern" => if entry.value is .Str(text) && incur.js.utf16_len(text) > PATTERN_LIMIT { continue },
+            "format" => if entry.value is .Str(text) && text is "date" | "date-time" | "duration" | "time" { continue },
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => if entry.value is .Array(items) {
+                let kept: Vec<incur.Value> = []
+                for item in items {
+                    let compacted = compact_schema(item)
+                    if compacted is .Object(o) && !o.is_empty() { kept.push(compacted.clone()) }
+                }
+                if !kept.is_empty() { out.put(entry.key, .Array(kept)) }
+                continue
+            },
+            "additionalProperties" | "contains" | "items" | "not" | "propertyNames" => {
+                out.put(entry.key, compact_schema(entry.value))
+                continue
+            }
+            "$$defs" | "patternProperties" | "properties" => if entry.value is .Object(map) {
+                let compacted = incur.Object.new()
+                for e in map.entries { compacted.put(e.key, compact_schema(e.value)) }
+                out.put(entry.key, .Object(compacted))
+                continue
+            },
+            _ => {}
+        }
+        out.put(entry.key, entry.value.clone())
+    }
+    .Object(out)
+}
+
+/// Request-body fields and the names every valid body must include.
+priv struct BodyFields { pub properties: incur.Object = incur.Object {}, pub required: Vec<str> = [] }
+
+/// Flattens a request-body schema into option fields, merging `allOf` members and `anyOf`/`oneOf`
+/// object variants.
+priv fn body_fields(body: incur.Value) -> BodyFields {
+    if !body.is_object() { return BodyFields {} }
+    let own = BodyFields {}
+    if body.get_view("properties") is .Some(.Object(properties)) { own.properties = properties.clone() }
+    if body.get_view("required") is .Some(.Array(names)) {
+        for name in names {
+            if name is .Str(text) { own.required.push(text.clone()) }
+        }
+    }
+    let members: Vec<BodyFields> = [own]
+    if body.get_view("allOf") is .Some(.Array(all)) {
+        for member in all { members.push(body_fields(member)) }
+    }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(.Array(list)) = body.get_view(key) else { continue }
+        let variants = [without_defaults(body_fields(variant)) for variant in list if is_object_variant(variant)]
+        if variants.is_empty() { continue }
+        // Any one variant may be sent, so a field stays required only when every variant requires it.
+        let shared: Vec<str> = []
+        for name in variants[0].required {
+            if !variants.any({ variant => !variant.required.contains(name) }) { shared.push(name.clone()) }
+        }
+        members.push(BodyFields { properties: merge_properties(variants), required: shared })
+    }
+    // Every member applies at once, so fields accumulate and any member's requirement holds.
+    let required: Vec<str> = []
+    for member in members {
+        for name in member.required {
+            if !required.contains(name) { required.push(name.clone()) }
+        }
+    }
+    BodyFields { properties: merge_properties(members), required }
+}
+
+/// Drops field defaults from a union variant, which apply only when that variant is sent.
+priv fn without_defaults(move fields: BodyFields) -> BodyFields {
+    for entry in mut fields.properties.entries {
+        if entry.value is .Object(given) {
+            let stripped = given.clone()
+            stripped.entries.retain { e => e.key != "default" }
+            entry.value = .Object(stripped)
+        }
+    }
+    move fields
+}
+
+/// Whether a union variant can be an object. Others, such as a JSON-RPC batch array, carry no
+/// fields.
+priv fn is_object_variant(variant: incur.Value) -> bool {
+    // `true` accepts any body, so it adds no fields and makes none required.
+    if variant is .Bool(accepts) { return accepts }
+    if !variant.is_object() { return false }
+    let .Some(ty) = variant.get_view("type") else { return true }
+    match ty {
+        .Str(name) => name == "object",
+        .Array(names) => names.any({ name => name is .Str(text) && text == "object" }),
+        _ => false,
+    }
+}
+
+/// Merges same-named fields in first-seen order. A field whose schemas differ keeps only the
+/// `type` they share, along with a default its members agree on, so argv still coerces; otherwise
+/// it accepts any value. The server validates it against the composed schema.
+priv fn merge_properties(fields: Vec<BodyFields>) -> incur.Object {
+    let out = incur.Object.new()
+    for field in fields {
+        for entry in field.properties.entries {
+            if out.contains(entry.key) { continue }
+            let types: Vec<str> = []
+            let defaults: Vec<incur.Value> = []
+            let same = true
+            for other in fields {
+                let .Some(given) = other.properties.get_view(entry.key) else { continue }
+                let schema = given.to_owned()
+                if !same_json(schema, entry.value) { same = false }
+                let ty = schema_type(schema)
+                types.push(if ty is .Some(t) { incur.json.stringify(t) } else { "" })
+                // Union variants drop their defaults, so a default here comes from a member that
+                // always applies.
+                if schema.get_view("default") is .Some(default) { defaults.push(default.to_owned()) }
+            }
+            if same {
+                out.put(entry.key, entry.value.clone())
+                continue
+            }
+            let kept = incur.Object.new()
+            if schema_type(entry.value) is .Some(ty) && !types.any({ t => t != types[0] }) {
+                kept.put("type", ty.clone())
+                if !defaults.is_empty() && !defaults.any({ d => !same_json(d, defaults[0]) }) { kept.put("default", defaults[0].clone()) }
+            }
+            out.put(entry.key, .Object(kept))
+        }
+    }
+    out
+}
+
+priv fn same_json(a: incur.Value, b: incur.Value) -> bool { incur.json.stringify(a) == incur.json.stringify(b) }
+
+/// A schema's `type`, or the JSON type of its `const` value when it declares none.
+priv fn schema_type(schema: incur.Value) -> Option<incur.Value> {
+    if schema.get_view("type") is .Some(ty) { return .Some(ty.to_owned()) }
+    let .Some(value) = schema.get_view("const") else { return .None }
+    match value {
+        .Bool(_) => .Some(.Str("boolean")),
+        .Str(_) => .Some(.Str("string")),
+        .Int(_) | .BigInt(_) | .Float(_) => .Some(.Str("number")),
+        _ => .None,
+    }
+}
+
+/// Returns the OpenAPI 3.2 document describing a CLI's commands over HTTP, as the CLI serves it at
+/// `/openapi.json`. Load generated commands with `Cli.load` first.
+pub fn from_cli(cli: incur.Cli) -> incur.Value {
+    let paths = incur.Object.new()
+    if cli.root_command() is .Some(root) { add_command(mut paths, [], root, cli.options.globals) }
+    add_entries(mut paths, [], cli.commands, cli.options.globals)
+    let info = incur.Object.new()
+    info.put_str("title", cli.name)
+    info.put_str("version", cli.options.version.clone() ?? "0.0.0")
+    info.put_str_if_some("description", incur.non_empty(cli.options.description))
+    let out = incur.Object.new()
+    out.put_str("openapi", "3.2.0")
+    out.put("info", .Object(info))
+    out.put("paths", .Object(paths))
+    .Object(out)
+}
+
+/// Adds the operations of a command list.
+priv fn add_entries(mut paths: incur.Object, segments: Vec<str>, commands: Vec<incur.Named>, globals: Option<incur.Type>) {
+    for named in commands {
+        let next = segments.clone()
+        next.append_move(std.text.split_whitespace(named.name))
+        match named.entry {
+            .Alias(_) | .Gateway(_) => {}
+            .Command(command) => add_command(mut paths, next, command.view(), globals),
+            .Group(child) => {
+                let group = child.view()
+                if group.options.root is .Some(root) { add_command(mut paths, next, root, globals) }
+                add_entries(mut paths, next, group.commands, globals)
+            }
+        }
+    }
+}
+
+/// Adds one operation per path variant of a command: required arguments always appear in the path,
+/// and each optional argument adds a longer variant.
+priv fn add_command(mut paths: incur.Object, segments: Vec<str>, command: incur.Command, globals: Option<incur.Type>) {
+    let args = schema_object(command.args)
+    let options = schema_object(with_globals(command.options, globals))
+    let has_options = command.options.is_some() || globals.is_some()
+    let method = infer_method(segments)
+    let in_query = method is "get" | "delete"
+
+    let arg_list = properties_of(args)
+    let base: u64 = 0
+    while base < arg_list.len() && incur.json_schema.is_required(args, arg_list[base].key) { base += 1 }
+    for count in base..=arg_list.len() {
+        let parts = [incur.http.encode_component(segment) for segment in segments]
+        let params: Vec<incur.Value> = []
+        let names: Vec<str> = []
+        for i in 0..count {
+            let name = arg_list[i].key.clone()
+            parts.push("{$name}")
+            params.push(parameter(name, "path", true, arg_list[i].value))
+            names.push(name)
+        }
+        if in_query {
+            for entry in properties_of(options) { params.push(parameter(entry.key, "query", incur.json_schema.is_required(options, entry.key), entry.value)) }
+        }
+
+        let operation = incur.Object.new()
+        operation.put_str("operationId", operation_id(segments, method, names))
+        operation.put_str_if_some("summary", incur.non_empty(command.description))
+        if !params.is_empty() { operation.put("parameters", .Array(params)) }
+        if has_options && !in_query {
+            let body = incur.Object.new()
+            body.put("required", .Bool(options.contains("required")))
+            body.put("content", json_content(.Object(options.clone())))
+            operation.put("requestBody", .Object(body))
+        }
+        operation.put("responses", responses(if command.output is .Some(ty) { ty.json_schema() } else { incur.Value.empty_object() }))
+
+        let path = "/${std.text.join(parts, "/")}"
+        let item = if paths.get_view(path) is .Some(.Object(existing)) { existing.clone() } else { incur.Object.new() }
+        item.put(method, .Object(operation))
+        paths.put(path, .Object(item))
+    }
+}
+
+/// Adds the global options to a command's. HTTP requests send both in the same query or body, and a
+/// global wins over a same-named option.
+priv fn with_globals(options: Option<incur.Type>, globals: Option<incur.Type>) -> Option<incur.Type> {
+    let .Some(shared) = globals else { return options.clone() }
+    let fields: Vec<incur.Field> = if options is .Some(ty) { ty.fields().to_vec() } else { [] }
+    for f in shared.fields() { put_field(mut fields, f.name, f.ty.clone()) }
+    .Some(incur.Type.object(fields))
+}
+
+/// The JSON Schema of an object type, or an empty object.
+priv fn schema_object(ty: Option<incur.Type>) -> incur.Object {
+    if ty is .Some(given) && given.json_schema() is .Object(object) { object.clone() } else { incur.Object.new() }
+}
+
+priv fn properties_of(schema: incur.Object) -> Vec<incur.Property> {
+    if schema.get_view("properties") is .Some(.Object(properties)) { properties.entries.clone() } else { [] }
+}
+
+priv fn parameter(name: str, location: str, required: bool, schema: incur.Value) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str("name", name)
+    out.put_str("in", location)
+    if required { out.put("required", .Bool(true)) }
+    out.put("schema", schema.clone())
+    .Object(out)
+}
+
+/// Infers the HTTP method from the words of a command path.
+priv fn infer_method(segments: Vec<str>) -> str {
+    let found: Vec<str> = []
+    for segment in segments { found.append_move(name_words(segment)) }
+    if found.any({ w => w is "delete" | "remove" | "rm" | "destroy" | "clear" }) { return "delete" }
+    if found.any({ w => w is "update" | "edit" | "modify" | "set" | "enable" | "disable" | "rename" | "patch" }) { return "patch" }
+    if found.any({ w => is_read_word(w) }) { return "get" }
+    "post"
+}
+
+priv fn is_read_word(word: str) -> bool {
+    word is "get" | "list" | "show" | "read" | "search" | "find" | "status" | "describe" | "info" | "health" | "check"
+}
+
+/// The lowercase words of a name, split at non-word characters and before a capital that follows a
+/// lowercase letter or digit.
+priv fn name_words(name: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let previous: u8 = ' '
+    let bytes: [u8] = name
+    for b in bytes {
+        let capital = b >= 'A' && b <= 'Z'
+        if !is_word(b) || capital && (previous >= 'a' && previous <= 'z' || incur.js.is_digit(previous)) { out.push("") }
+        if b < 0x80 && is_word(b) { out[out.len() - 1].push_byte(std.text.ascii_lower(b)) }
+        previous = b
+    }
+    out
+}
+
+/// Whether a byte matches `\w`.
+priv fn is_word(b: u8) -> bool { incur.js.is_alphanumeric(b) || b == '_' }
+
+/// Whether a byte matches `[\s_-]`.
+priv fn is_separator(b: u8) -> bool { b == '_' || b == '-' || incur.js.is_whitespace(b.to_u32()) }
+
+/// Returns the operation id: the method followed by the path and arguments in PascalCase, as
+/// replacing `(?:^|[\s_-]+)(\w)` with the uppercased character gives.
+priv fn operation_id(segments: Vec<str>, method: str, args: Vec<str>) -> str {
+    let all = segments.clone()
+    all.append_cloned(args)
+    let text = std.text.join(all, " ")
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    out.push_str(method)
+    let i: u64 = 0
+    while i < text.len() {
+        let end = text.skip_bytes(i, { b => is_separator(b) })
+        // At the start, `^` matches before a run of separators is tried.
+        if i == 0 && is_word(text.byte(0)) { end = 0 }
+        if end < text.len() && is_word(text.byte(end)) && (end > i || i == 0) {
+            out.push_byte(std.text.ascii_upper(text.byte(end)))
+            i = end + 1
+            continue
+        }
+        if end > i {
+            // Without a word character after it, the run gives back its last underscore.
+            let last = text.rskip_bytes(end, { b => b != '_' })
+            if last > i + 1 {
+                out.push_byte('_')
+                i = last
+                continue
+            }
+        }
+        let stop = std.num.max(end, i + 1)
+        out.push_bytes(bytes[i..stop])
+        i = stop
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Returns the responses of a generated operation.
+priv fn responses(output: incur.Value) -> incur.Value {
+    let props = incur.Object.new()
+    props.put("ok", constant(true))
+    props.put("data", output.clone())
+    props.put("meta", meta_schema())
+    let out = incur.Object.new()
+    out.put("200", response("Command completed successfully.", ["ok", "data", "meta"], props))
+    out.put("400", error_response("Validation error."))
+    out.put("500", error_response("Command failed."))
+    .Object(out)
+}
+
+/// Returns `{ const: value }`.
+priv fn constant(value: bool) -> incur.Value {
+    let out = incur.Object.new()
+    out.put("const", .Bool(value))
+    .Object(out)
+}
+
+/// Returns `{ type: name }`.
+priv fn typed(name: str) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str("type", name)
+    .Object(out)
+}
+
+/// Returns an object schema with required properties.
+priv fn object_schema(required: [str], props: incur.Object) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str("type", "object")
+    out.put("required", incur.Value.from_strs(required))
+    out.put("properties", .Object(props.clone()))
+    .Object(out)
+}
+
+/// Returns `{ "application/json": { schema } }`.
+priv fn json_content(schema: incur.Value) -> incur.Value {
+    let media = incur.Object.new()
+    media.put("schema", schema.clone())
+    let out = incur.Object.new()
+    out.put("application/json", .Object(media))
+    .Object(out)
+}
+
+/// Returns a JSON response description.
+priv fn response(description: str, required: [str], props: incur.Object) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str("description", description)
+    out.put("content", json_content(object_schema(required, props)))
+    .Object(out)
+}
+
+/// Returns an error response description.
+priv fn error_response(description: str) -> incur.Value {
+    let fields = incur.Object.new()
+    for name in ["code", "message", "hint"] { fields.put(name, typed("string")) }
+    fields.put("retryable", typed("boolean"))
+    let props = incur.Object.new()
+    props.put("ok", constant(false))
+    props.put("error", object_schema(["code", "message"], fields))
+    props.put("meta", meta_schema())
+    response(description, ["ok", "error", "meta"], props)
+}
+
+/// Returns the schema of a response's `meta`.
+priv fn meta_schema() -> incur.Value {
+    let props = incur.Object.new()
+    props.put("command", typed("string"))
+    props.put("duration", typed("string"))
+    object_schema(["command", "duration"], props)
+}

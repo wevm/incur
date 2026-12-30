@@ -1,0 +1,246 @@
+/// Help text for command groups and commands.
+namespace incur.help
+
+/// A command listed in help output.
+pub struct Entry {
+    /// The command name.
+    pub name: str
+    /// What the command does.
+    pub description: Option<str> = .None
+}
+
+/// Options for `format_root` and `format_command`.
+pub struct Options {
+    /// Alternative binary names.
+    pub aliases: Vec<str> = []
+    /// Positional arguments.
+    pub args: Option<incur.Type> = .None
+    /// Subcommands to list.
+    pub commands: Vec<Entry> = []
+    /// Config file flag name, such as `config`.
+    pub config_flag: Option<str> = .None
+    /// Description.
+    pub description: Option<str> = .None
+    /// Environment variables.
+    pub env: Option<incur.Type> = .None
+    /// Current values of the variables `env` declares, to show which are set.
+    pub env_source: incur.Object = incur.Object {}
+    /// Usage examples.
+    pub examples: Vec<incur.Example> = []
+    /// Global options.
+    pub globals: Option<incur.Type> = .None
+    /// Built-in commands to leave out of the integrations list.
+    pub hide_builtins: Vec<str> = []
+    /// Hide the global options section.
+    pub hide_global_options: bool = false
+    /// Hide the skills integration.
+    pub hide_skills: bool = false
+    /// Hide the `--update` flag.
+    pub hide_update: bool = false
+    /// Text shown after examples.
+    pub hint: Option<str> = .None
+    /// Named options.
+    pub options: Option<incur.Type> = .None
+    /// Whether to show root-only integrations and flags.
+    pub root: bool = false
+    /// Alternative usage lines.
+    pub usage: Vec<incur.Usage> = []
+    /// Version shown in the title.
+    pub version: Option<str> = .None
+}
+
+/// Formats help for a command group.
+pub fn format_root(name: str, options: Options) -> str {
+    let lines: Vec<str> = [title(name, options), "", "Usage: $name <command>"]
+    push_aliases(mut lines, options)
+    push_commands(mut lines, options.commands)
+    push_globals(mut lines, options)
+    std.text.join(lines, "\n")
+}
+
+/// Formats help for a command.
+pub fn format_command(name: str, options: Options) -> str {
+    let lines: Vec<str> = [title(name, options), ""]
+    push_usage(mut lines, name, options)
+    push_aliases(mut lines, options)
+
+    if options.args is .Some(args) && !args.fields().is_empty() {
+        lines.push("\nArguments:")
+        push_rows(mut lines, [(field.name.clone(), field.ty.description.clone() ?? "") for field in args.fields()])
+    }
+
+    if options.options is .Some(named) && !named.fields().is_empty() {
+        lines.push("\nOptions:")
+        push_rows(mut lines, option_rows(named))
+    }
+
+    if !options.examples.is_empty() {
+        lines.push("\nExamples:")
+        let commands = [if example.command.is_empty() { name.clone() } else { "$name ${example.command}" } for example in options.examples]
+        let width = widest(commands)
+        for i in 0..commands.len() {
+            let description = incur.non_empty(options.examples[i].description)
+            lines.push(if description is .Some(text) { "  ${incur.js.pad(commands[i], width)}  # $text" } else { "  ${commands[i]}" })
+        }
+    }
+
+    if incur.non_empty(options.hint) is .Some(hint) { lines.push("\n$hint") }
+    push_commands(mut lines, options.commands)
+    if !options.hide_global_options { push_globals(mut lines, options) }
+
+    if options.env is .Some(env) && !env.fields().is_empty() {
+        lines.push("\nEnvironment Variables:")
+        push_rows(mut lines, [(field.name.clone(), env_description(field, options.env_source)) for field in env.fields()])
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn title(name: str, options: Options) -> str {
+    let out = name.clone()
+    if options.version is .Some(version) { out.push("@$version") }
+    if incur.non_empty(options.description) is .Some(description) { out.push(" \u{2014} $description") }
+    out
+}
+
+priv fn push_usage(mut lines: Vec<str>, name: str, options: Options) {
+    if options.usage.is_empty() {
+        let line = "Usage: $name"
+        if options.args is .Some(args) {
+            for field in args.fields() {
+                let type_name = field.ty.type_name()
+                let label = if type_name.contains("|") { type_name.clone() } else { field.name.clone() }
+                if type_name == "array" { label.push("...") }
+                line.push(if field.ty.is_optional() { " [$label]" } else { " <$label>" })
+            }
+        }
+        if options.options.is_some() { line.push(" [options]") }
+        if !options.commands.is_empty() { line.push(" | <command>") }
+        lines.push(line)
+        return
+    }
+    for i in 0..options.usage.len() {
+        let usage = options.usage[i]
+        let parts: Vec<str> = []
+        if incur.non_empty(usage.prefix) is .Some(prefix) { parts.push(prefix.clone()) }
+        parts.push(name.clone())
+        for arg in usage.args { parts.push("<$arg>") }
+        for option in usage.options { parts.push("--$option <$option>") }
+        if incur.non_empty(usage.suffix) is .Some(suffix) { parts.push(suffix.clone()) }
+        lines.push("${if i == 0 { "Usage: " } else { "       " }}${std.text.join(parts, " ")}")
+    }
+}
+
+priv fn push_aliases(mut lines: Vec<str>, options: Options) {
+    if !options.aliases.is_empty() { lines.push("Aliases: ${std.text.join(options.aliases, ", ")}") }
+}
+
+/// Lists subcommands with aligned descriptions.
+priv fn push_commands(mut lines: Vec<str>, commands: Vec<Entry>) {
+    if commands.is_empty() { return }
+    lines.push("\nCommands:")
+    let width = widest([command.name.clone() for command in commands])
+    for command in commands {
+        let description = incur.non_empty(command.description)
+        lines.push(if description is .Some(text) { "  ${incur.js.pad(command.name, width)}  $text" } else { "  ${command.name}" })
+    }
+}
+
+/// Lists labels with aligned descriptions.
+priv fn push_rows(mut lines: Vec<str>, rows: Vec<(str, str)>) {
+    let width = widest([row.0.clone() for row in rows])
+    for row in rows { lines.push("  ${incur.js.pad(row.0, width)}  ${row.1}") }
+}
+
+/// The widest label in UTF-16 code units.
+priv fn widest(labels: Vec<str>) -> u64 {
+    let width: u64 = 0
+    for label in labels { width = std.num.max(width, incur.js.utf16_len(label)) }
+    width
+}
+
+/// Returns the default help shows, which leaves out empty arrays.
+priv fn shown_default(ty: incur.Type) -> Option<str> {
+    let .Some(value) = ty.default else { return .None }
+    if value is .Array(items) && items.is_empty() { .None } else { .Some(incur.json.to_text(value)) }
+}
+
+/// Returns each option's flag, with its alias and value hint, and its description.
+priv fn option_rows(options: incur.Type) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    for field in options.fields() {
+        let type_name = field.ty.type_name()
+        let flag = "--${incur.js.to_kebab(field.name)}"
+        if field.alias is .Some(alias) { flag.push(", -$alias") }
+        if type_name != "boolean" { flag.push(" <$type_name>") }
+        let text = "${if field.ty.deprecated { "[deprecated] " } else { "" }}${field.ty.description.clone() ?? ""}"
+        let default = shown_default(field.ty)
+        if default is .Some(shown) && !(type_name == "boolean" && shown == "false") { text.push(" (default: $shown)") }
+        rows.push((flag, text))
+    }
+    rows
+}
+
+priv fn env_description(field: incur.Field, source: incur.Object) -> str {
+    let notes: Vec<str> = []
+    if source.get_view(field.name) is .Some(value) { notes.push("set: ${redact(incur.json.to_text(value))}") }
+    if shown_default(field.ty) is .Some(default) { notes.push("default: $default") }
+    let text = field.ty.description.clone() ?? ""
+    if notes.is_empty() { text } else { "$text (${std.text.join(notes, ", ")})" }
+}
+
+/// Hides a value except for the last four characters of long ones.
+priv fn redact(value: str) -> str {
+    let units = std.utf16.utf8_to_utf16(value)
+    let len = units.len()
+    if len <= 4 { "****" } else { "****${incur.js.slice_utf16(units, len - 4, len)}" }
+}
+
+/// Adds the integrations and global options sections.
+priv fn push_globals(mut lines: Vec<str>, options: Options) {
+    if options.root {
+        let builtins: Vec<(str, str)> = [
+            ("completions", "Generate shell completion script"),
+            ("mcp", "Register as MCP server (add, doctor)"),
+            ("skills", "Sync skill files to agents (add, list)"),
+        ]
+        builtins.retain { row => !options.hide_builtins.contains(row.0) && !(options.hide_skills && row.0 == "skills") }
+        if !builtins.is_empty() {
+            lines.push("\nIntegrations:")
+            push_rows(mut lines, builtins)
+        }
+    }
+    if options.globals is .Some(globals) && !globals.fields().is_empty() {
+        lines.push("\nCustom Global Options:")
+        push_rows(mut lines, option_rows(globals))
+    }
+    lines.push("\nGlobal Options:")
+    push_rows(mut lines, global_flags(options))
+}
+
+/// Returns the built-in global flags and their descriptions, such as
+/// `("--format <toon|json|yaml|md|jsonl>", "Output format")`, sorted as help shows them.
+pub fn global_flags(options: Options) -> Vec<(str, str)> {
+    let flags: Vec<(str, str)> = [
+        ("--filter-output <keys>", "Filter output by key paths (e.g. foo,bar.baz,a[0,3])"),
+        ("--format <toon|json|yaml|md|jsonl>", "Output format"),
+        ("--help", "Show help"),
+        ("--json", "Shorthand for --format json"),
+        ("--llms, --llms-full", "Print LLM-readable manifest"),
+        ("--schema", "Show JSON Schema for command"),
+        ("--token-count", "Print token count of output (instead of output)"),
+        ("--token-limit <n>", "Limit output to n tokens"),
+        ("--token-offset <n>", "Skip first n tokens of output"),
+        ("--full-output", "Show full output envelope"),
+    ]
+    if incur.non_empty(options.config_flag) is .Some(flag) {
+        flags.push(("--$flag <path>", "Load JSON option defaults from a file"))
+        flags.push(("--no-$flag", "Disable JSON option defaults for this run"))
+    }
+    if options.root {
+        flags.push(("--mcp", "Start as MCP stdio server"))
+        flags.push(("--version", "Show version"))
+        if !options.hide_update { flags.push(("--update", "Update to latest version")) }
+    }
+    flags.sort_by { a, b => incur.js.locale_compare(a.0, b.0) }
+    flags
+}

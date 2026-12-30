@@ -1,0 +1,289 @@
+/// MCP resources, resource templates, prompts, completion and apps, served next to tools.
+namespace incur.mcp.features
+
+/// The MIME type of MCP App views.
+priv const APP_MIME_TYPE: str = "text/html;profile=mcp-app"
+
+/// A compiled level 1 URI template: literals around variables.
+priv struct Pattern {
+    /// The text before, between and after the variables: one more than `names`.
+    literals: Vec<str>
+    /// The variable names.
+    names: Vec<str>
+}
+
+/// Compiles a template, or returns `.None` for other expressions and stray braces.
+priv fn Pattern.compile(template: str) -> Option<Pattern> {
+    let p = Pattern { literals: [], names: [] }
+    let rest = template.clone()
+    while (rest.contains("{") || rest.contains("}")) {
+        let start = rest.skip_bytes(0, { b => b != '{' && b != '}' })
+        if rest.byte(start) != '{' { return .None }
+        let close = rest.find_from("}", start) ?? return .None
+        let name = rest[start + 1..close].clone()
+        if name.is_empty() || name.skip_bytes(0, { b => incur.js.is_alphanumeric(b) || b == '_' }) != name.len() { return .None }
+        p.literals.push(rest[..start].clone())
+        p.names.push(name)
+        rest = rest[close + 1..].clone()
+    }
+    p.literals.push(rest)
+    .Some(p)
+}
+
+/// Matches a URI and returns the variables. Each variable takes as much as still lets the rest
+/// match, like a greedy regular expression.
+priv fn Pattern.match_uri(p: Pattern, uri: str) -> Option<incur.Value> {
+    if !uri.starts_with(p.literals[0]) { return .None }
+    let from = p.literals[0].len()
+    let values: Vec<str> = []
+    // One flag per variable and position: whether matching from there failed. It keeps matching
+    // polynomial in the length of the URI.
+    let failed: Vec<bool> = Vec.filled(p.names.len() * (uri.len() + 1), false)
+    if !p.match_from(uri, from, mut values, mut failed) { return .None }
+    let out = incur.Object.new()
+    for i in 0..values.len() { out.put_str(p.names[i], values[i]) }
+    .Some(.Object(out))
+}
+
+/// Matches the variables after the ones in `values` from byte `at` on.
+priv fn Pattern.match_from(p: Pattern, uri: str, at: u64, mut values: Vec<str>, mut failed: Vec<bool>) -> bool {
+    let index = values.len()
+    if index == p.names.len() { return at == uri.len() }
+    let flag = index * (uri.len() + 1) + at
+    if failed[flag] { return false }
+    let end = uri.skip_bytes(at, { b => b != '/' && b != ',' })
+    while end > at {
+        if uri.is_char_boundary(end) && uri[end..].starts_with(p.literals[index + 1]) {
+            values.push(uri[at..end].clone())
+            if p.match_from(uri, end + p.literals[index + 1].len(), mut values, mut failed) { return true }
+            values.truncate(index)
+        }
+        end -= 1
+    }
+    failed[flag] = true
+    false
+}
+
+/// Fails for an app without a `ui://` URI or a template with unsupported expressions.
+pub fn check(cli: incur.Cli) fails { incur.Error } {
+    for app in cli.apps {
+        if !app.uri.starts_with("ui://") { fail incur.Error.new("MCP app \"${app.name}\" needs a ui:// URI, got \"${app.uri}\".") }
+    }
+    for template in cli.resource_templates {
+        if Pattern.compile(template.uri_template).is_none() { fail incur.Error.new("Unsupported URI template: ${template.uri_template}") }
+    }
+}
+
+priv fn has_resources(cli: incur.Cli) -> bool { !cli.resources.is_empty() || !cli.resource_templates.is_empty() || !cli.apps.is_empty() }
+
+priv fn has_completions(cli: incur.Cli) -> bool { !cli.prompts.is_empty() || !cli.resource_templates.is_empty() }
+
+/// Adds the capabilities a CLI's features declare after `tools`.
+pub fn capabilities(cli: incur.Cli, mut out: incur.Object) {
+    let changed = incur.mcp.modern.object([("listChanged", .Bool(true))])
+    if has_resources(cli) { out.put("resources", changed.clone()) }
+    if !cli.prompts.is_empty() { out.put("prompts", changed.clone()) }
+    if has_completions(cli) { out.put("completions", incur.Value.empty_object()) }
+}
+
+/// Whether a configured feature answers a method.
+pub fn handles(cli: incur.Cli, method: str) -> bool {
+    match method {
+        "resources/list" | "resources/templates/list" | "resources/read" => has_resources(cli),
+        "prompts/list" | "prompts/get" => !cli.prompts.is_empty(),
+        "completion/complete" => has_completions(cli),
+        _ => false,
+    }
+}
+
+/// Answers a method `handles` accepts.
+pub fn answer(cli: incur.Cli, method: str, params: incur.Value) -> incur.Value fails { incur.mcp.modern.Reject } {
+    match method {
+        "resources/list" => {
+            let items = [entry("uri", r.uri, r.name, r.title, r.description, r.mime_type, r.icons) for r in cli.resources]
+            for app in cli.apps { items.push(entry("uri", app.uri, app.name, app.title, app.description, .Some(APP_MIME_TYPE), .None)) }
+            incur.mcp.modern.object([("resources", .Array(items))])
+        }
+        "resources/templates/list" => {
+            let items = [entry("uriTemplate", t.uri_template, t.name, t.title, t.description, t.mime_type, t.icons) for t in cli.resource_templates]
+            incur.mcp.modern.object([("resourceTemplates", .Array(items))])
+        }
+        "resources/read" => incur.mcp.modern.object([("contents", read(cli, params.get_str("uri") ?? "")?)]),
+        "prompts/list" => incur.mcp.modern.object([("prompts", .Array([prompt_entry(p) for p in cli.prompts]))]),
+        "prompts/get" => render(cli, params)?,
+        _ => incur.mcp.modern.object([("completion", complete(cli, params)?)]),
+    }
+}
+
+/// Returns the `resources/read` contents of a URI.
+priv fn read(cli: incur.Cli, uri: str) -> incur.Value fails { incur.mcp.modern.Reject } {
+    for r in cli.resources {
+        if r.uri == uri {
+            let load = r.read
+            return contents(load(), uri, r.mime_type)
+        }
+    }
+    for app in cli.apps {
+        if app.uri == uri { return app_contents(app) }
+    }
+    for t in cli.resource_templates {
+        if Pattern.compile(t.uri_template) is .Some(p) && p.match_uri(uri) is .Some(variables) {
+            let load = t.read
+            return contents(load(uri, variables), uri, t.mime_type)
+        }
+    }
+    fail invalid("Resource not found: $uri", .Some(incur.mcp.modern.object([("uri", .Str(uri.clone()))])))
+}
+
+priv fn invalid(message: str, data: Option<incur.Value> = .None) -> incur.mcp.modern.Reject {
+    incur.mcp.modern.Reject { code: -32602, message: message.clone(), data: data.clone() }
+}
+
+/// The view of an app as `resources/read` returns it, with the app's hints in `_meta.ui`.
+priv fn app_contents(app: incur.mcp.App) -> incur.Value {
+    let ui = incur.Object.new()
+    if app.csp is .Some(csp) {
+        let domains = incur.Object.new()
+        put_strs(mut domains, "connectDomains", csp.connect_domains)
+        put_strs(mut domains, "resourceDomains", csp.resource_domains)
+        put_strs(mut domains, "frameDomains", csp.frame_domains)
+        put_strs(mut domains, "baseUriDomains", csp.base_uri_domains)
+        ui.put("csp", .Object(domains))
+    }
+    if app.prefers_border is .Some(border) { ui.put("prefersBorder", .Bool(border)) }
+    let item = incur.Object.new()
+    item.put_str("uri", app.uri)
+    item.put_str("mimeType", APP_MIME_TYPE)
+    item.put_str("text", app.html)
+    if !ui.is_empty() { item.put("_meta", incur.mcp.modern.object([("ui", .Object(ui))])) }
+    .Array([.Object(item)])
+}
+
+priv fn put_strs(mut out: incur.Object, key: str, items: Option<Vec<str>>) {
+    if items is .Some(given) { out.put(key, incur.Value.from_strs(given)) }
+}
+
+/// Normalizes what a read returned into `resources/read` contents.
+priv fn contents(result: incur.Value, uri: str, mime_type: Option<str>) -> incur.Value {
+    let items: Vec<incur.Value> = match result {
+        .Str(_) => [incur.mcp.modern.object([("text", result.clone())])],
+        .Array(items) => items.clone(),
+        _ => [result.clone()],
+    }
+    let out: Vec<incur.Value> = []
+    for item in items {
+        let content = incur.Object.new()
+        content.put("uri", item.get_cloned("uri") ?? .Str(uri.clone()))
+        content.put_str_if_some("mimeType", incur.non_empty(item.get_str("mimeType")))
+        if item.get_view("mimeType").is_none() { content.put_str_if_some("mimeType", incur.non_empty(mime_type)) }
+        if item is .Object(fields) {
+            for field in fields.entries {
+                if field.key != "uri" && field.key != "mimeType" { content.put(field.key, field.value.clone()) }
+            }
+        }
+        out.push(.Object(content))
+    }
+    .Array(out)
+}
+
+/// Answers `prompts/get`.
+priv fn render(cli: incur.Cli, params: incur.Value) -> incur.Value fails { incur.mcp.modern.Reject } {
+    let name = params.get_str("name") ?? ""
+    let .Some(at) = cli.prompts.find_index({ p => p.name == name }) else { fail invalid("Prompt $name not found") }
+    let args = params.get_cloned("arguments") ?? incur.Value.empty_object()
+    if cli.prompts[at].args is .Some(ty) {
+        let v = incur.Validator {}
+        let parsed = v.parse(ty, .Some(args))
+        if v.failure is .Some(reason) { fail invalid("Invalid arguments for prompt $name: $reason") }
+        if !v.issues.is_empty() { fail invalid("Invalid arguments for prompt $name: ${incur.mcp.issues_text(v.issues)}") }
+        args = parsed ?? incur.Value.empty_object()
+    } else if !args.is_object() {
+        args = incur.Value.empty_object()
+    }
+    let get = cli.prompts[at].get
+    let messages = get(args).clone()
+    if messages is .Str(_) {
+        let content = incur.mcp.modern.object([("type", .Str("text")), ("text", messages)])
+        messages = .Array([incur.mcp.modern.object([("role", .Str("user")), ("content", content)])])
+    }
+    let out = incur.Object.new()
+    out.put_str_if_some("description", incur.non_empty(cli.prompts[at].description))
+    out.put("messages", messages)
+    .Object(out)
+}
+
+/// Returns the `completion` of `completion/complete`.
+priv fn complete(cli: incur.Cli, params: incur.Value) -> incur.Value fails { incur.mcp.modern.Reject } {
+    let argument = params.get_cloned("argument") ?? .Null
+    let name = argument.get_str("name") ?? ""
+    for completion in completions(cli, params.get_cloned("ref") ?? .Null)? {
+        if completion.name != name { continue }
+        let chosen = incur.Object.new()
+        if (params.get_cloned("context") ?? .Null).get_cloned("arguments") is .Some(given) && given is .Object(values) {
+            for value in values.entries { chosen.put(value.key, .Str(incur.json.to_text(value.value))) }
+        }
+        let suggest = completion.complete
+        let values = suggest(argument.get_str("value") ?? "", .Object(chosen)).clone()
+        let total = values.len()
+        values.truncate(100)
+        return incur.mcp.modern.object([("values", incur.Value.from_strs(values)), ("total", .Int(total.to_i64())), ("hasMore", .Bool(total > 100))])
+    }
+    incur.mcp.modern.object([("values", .Array([])), ("hasMore", .Bool(false))])
+}
+
+/// Returns the completers of the prompt or template a reference names. Fixed resources have none.
+priv fn completions(cli: incur.Cli, reference: incur.Value) -> Vec<incur.mcp.Completion> fails { incur.mcp.modern.Reject } {
+    if reference.get_str("type") == .Some("ref/prompt") {
+        let name = reference.get_str("name") ?? ""
+        for p in cli.prompts {
+            if p.name == name { return p.complete.clone() }
+        }
+        fail invalid("Prompt $name not found")
+    }
+    let uri = reference.get_str("uri") ?? ""
+    for t in cli.resource_templates {
+        if t.uri_template == uri { return t.complete.clone() }
+    }
+    for r in cli.resources {
+        if r.uri == uri { return [] }
+    }
+    fail invalid("Resource template $uri not found")
+}
+
+/// Lists a resource or template.
+priv fn entry(key: str, uri: str, name: str, title: Option<str>, description: Option<str>, mime_type: Option<str>, icons: Option<Vec<incur.Icon>>) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str(key, uri)
+    out.put_str("name", name)
+    out.put_str_if_some("title", incur.non_empty(title))
+    out.put_str_if_some("description", incur.non_empty(description))
+    out.put_str_if_some("mimeType", incur.non_empty(mime_type))
+    put_icons(mut out, icons)
+    .Object(out)
+}
+
+/// Lists a prompt.
+priv fn prompt_entry(p: incur.mcp.Prompt) -> incur.Value {
+    let out = incur.Object.new()
+    out.put_str("name", p.name)
+    out.put_str_if_some("title", incur.non_empty(p.title))
+    out.put_str_if_some("description", incur.non_empty(p.description))
+    if p.args is .Some(ty) {
+        let items: Vec<incur.Value> = []
+        for f in ty.fields() {
+            let item = incur.Object.new()
+            item.put_str("name", f.name)
+            item.put_str_if_some("description", f.ty.description)
+            item.put("required", .Bool(!f.ty.optional && f.ty.default.is_none()))
+            items.push(.Object(item))
+        }
+        out.put("arguments", .Array(items))
+    }
+    put_icons(mut out, p.icons)
+    .Object(out)
+}
+
+/// Writes icons as MCP JSON, when set.
+pub fn put_icons(mut out: incur.Object, icons: Option<Vec<incur.Icon>>) {
+    if icons is .Some(list) { out.put("icons", .Array([icon.to_value() for icon in list])) }
+}

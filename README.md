@@ -34,7 +34,7 @@
 ## Features
 
 - [**Agent discovery**](#agent-discovery): built-in Skills and MCP sync (`skills add`, `mcp add`) so agents find your CLI automatically
-- [**Multi-language**](#multi-language): Rust, Python, and Zig ports with the same output, help, and agent integrations
+- [**Multi-language**](#multi-language): Rust, Python, Zig, and Blood ports with the same output, help, and agent integrations
 - [**Session savings**](#session-savings): up to **3× fewer tokens** per session vs. MCP or skill alternatives
 - [**Call-to-actions**](#call-to-actions): suggest next commands to agents and humans after a run
 - [**TOON output**](#toon-output): token-efficient default format that agents parse easily, with JSON, YAML, Markdown, and JSONL alternatives
@@ -1305,7 +1305,7 @@ Run `my-cli completions --help` for setup instructions.
 
 ### Multi-language
 
-incur also ships for Rust, Python, and Zig. Each port matches the TypeScript CLI's output, help, errors, and exit codes, and comes with the same agent discovery, global options, and MCP and HTTP serving.
+incur also ships for Rust, Python, Zig, and Blood. Each port is a separate implementation that matches the TypeScript CLI's output, help, errors, and exit codes, and comes with the same agent discovery, global options, and MCP and HTTP serving.
 
 #### Rust
 
@@ -1423,6 +1423,40 @@ $ greet world
 ```
 
 See the [Zig README](langs/zig/README.md) for more.
+
+#### Blood
+
+Requires [Blood](https://blood-lang.org) 0.0.26.
+
+```sh
+v=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/wevm/incur/releases/latest | sed 's|.*/incur@||')
+blood pkg add https://github.com/wevm/incur --tag "incur@$v" --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
+```
+
+```blood
+namespace app
+
+/// A greeting CLI
+@derive(incur.Commands)
+pub struct Greet {
+    /// Name to greet
+    @incur.Commands(arg: true) pub name: str
+}
+
+@derive(incur.Schema)
+pub struct Greeting { pub message: str }
+
+pub fn main() -> u8 needs { incur.Host } {
+    incur.serve<Greet>(incur.Cli.new("greet"), { mut c, greet => c.ok(Greeting { message: "hello ${greet.name}" }) })
+}
+```
+
+```sh
+$ greet world
+# → message: hello world
+```
+
+See the [Blood README](langs/blood/README.md) for more.
 
 ## API Reference
 

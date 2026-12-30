@@ -116,4 +116,39 @@ $ greet world
 # → message: hello world
 ```
 
+## [Blood](./blood)
+
+### Install
+
+Requires Blood 0.0.26.
+
+```sh
+blood pkg add https://github.com/wevm/incur --tag incur@0.13.0 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
+```
+
+### Usage
+
+```blood
+namespace app
+
+/// A greeting CLI
+@derive(incur.Commands)
+pub struct Greet {
+    /// Name to greet
+    @incur.Commands(arg: true) pub name: str
+}
+
+@derive(incur.Schema)
+pub struct Greeting { pub message: str }
+
+pub fn main() -> u8 needs { incur.Host } {
+    incur.serve<Greet>(incur.Cli.new("greet"), { mut c, greet => c.ok(Greeting { message: "hello ${greet.name}" }) })
+}
+```
+
+```sh
+$ greet world
+# → message: hello world
+```
+
 To work on a port, see [CONTRIBUTING.md](./CONTRIBUTING.md).

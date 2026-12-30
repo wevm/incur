@@ -1,0 +1,191 @@
+/// Fetch-backed commands: HTTP sources, curl-style argv parsing and response decoding.
+namespace incur.fetch
+
+/// Where a fetch-backed command sends its requests.
+pub enum Source {
+    /// A function without effects, such as an in-process API.
+    Local(fn(incur.http.Request) -> incur.http.Response)
+    /// A hosted API reached through `incur.Fetch`.
+    Hosted(Hosted)
+}
+
+/// A hosted API: requests keep their path and query below the base URL's path and gain the
+/// default headers.
+pub struct Hosted {
+    /// The base URL, such as `https://api.example.com/v1/`.
+    pub url: str
+    /// Headers sent with every request. Request headers take precedence.
+    pub headers: Vec<incur.http.Header> = []
+}
+
+/// Returns a source that forwards requests to a hosted API, such as
+/// `https://api.example.com/v1/`, with default headers.
+pub fn Source.from_request(url: str, headers: Vec<incur.http.Header>) -> Source {
+    .Hosted(Hosted { url: url.clone(), headers: headers.clone() })
+}
+
+/// Sends a request to a source.
+pub fn send(source: Source, request: incur.http.Request) -> incur.http.Response needs { incur.Fetch } fails { incur.FetchFailed } {
+    match source {
+        .Local(handle) => {
+            // The checker takes a stored function's result for a view of its argument.
+            let response = handle(request)
+            response.clone()
+        }
+        .Hosted(hosted) => {
+            let .Some(base) = incur.http.Url.parse(hosted.url) else { fail incur.FetchFailed {} }
+            let .Some(incoming) = incur.http.Url.parse(request.url) else { fail incur.FetchFailed {} }
+            let prefix = if base.path.ends_with("/") { base.path[..base.path.len() - 1] } else { base.path[..] }
+            let url = incur.http.Url { path: "$prefix${incoming.path}", query: incoming.query.clone(), ..base.clone() }
+            let headers = incur.http.Headers {}
+            for header in hosted.headers { headers.set(header.name, header.value) }
+            for header in request.headers.list { headers.set(header.name, header.value) }
+            incur.Fetch.send(incur.http.Request { url: url.to_text(), headers, ..request.clone() })?
+        }
+    }
+}
+
+/// Structured input parsed from curl-style argv.
+pub struct Input {
+    /// The request path.
+    pub path: str = "/"
+    /// The method.
+    pub method: str = "GET"
+    /// The headers.
+    pub headers: incur.http.Headers = incur.http.Headers {}
+    /// The body, or `.None` for none.
+    pub body: Option<str> = .None
+    /// Query parameters.
+    pub query: incur.http.SearchParams = incur.http.SearchParams {}
+}
+
+/// Parses curl-style argv: path segments, `--key value` and `--key=value` query parameters,
+/// `-X`/`--method`, `-H`/`--header`, and `-d`/`--data`/`--body`.
+pub fn parse_argv(argv: [str]) -> Input fails { incur.Error } {
+    let input = Input {}
+    let method: Option<str> = .None
+    let path = "/"
+    let first = true
+    let i: u64 = 0
+    while i < argv.len() {
+        let token = argv[i]
+        i += 1
+        let key = ""
+        if token.starts_with("--") {
+            let eq = token.find("=") ?? token.len()
+            key = token[2..eq].clone()
+            if eq < token.len() {
+                let value = token[eq + 1..].clone()
+                input.apply(mut method, key, value)
+                continue
+            }
+        } else if token.starts_with("-") && incur.js.utf16_len(token) == 2 {
+            key = match token {
+                "-X" => "method",
+                "-d" => "data",
+                "-H" => "header",
+                // An unknown short flag is skipped without consuming a value.
+                _ => continue,
+            }
+        } else {
+            if !first { path.push("/") }
+            path.push(token)
+            first = false
+            continue
+        }
+        if i >= argv.len() { fail incur.Error.new("Missing value for $token") }
+        input.apply(mut method, key, argv[i])
+        i += 1
+    }
+    // Repeated slashes collapse, so a `/users` token cannot form a protocol-relative `//users`.
+    while path.contains("//") { path = path.replace("//", "/") }
+    input.path = path
+    input.method = method ?? if input.body.is_some() { "POST" } else { "GET" }
+    input
+}
+
+/// Applies a reserved flag or sets a query parameter.
+priv fn Input.apply(mut input: Input, mut method: Option<str>, key: str, value: str) {
+    match key {
+        "method" => method = .Some(std.text.upper(value)),
+        "body" | "data" => input.body = .Some(value.clone()),
+        "header" => {
+            let colon = value.find(":") ?? value.len()
+            if colon < value.len() {
+                let name: view str = value[..colon]
+                let rest: view str = value[colon + 1..]
+                input.headers.set(incur.js.trim(name).to_owned(), incur.js.trim(rest).to_owned())
+            }
+        }
+        _ => input.query.set(key, value),
+    }
+}
+
+/// Builds a request to `http://localhost`. A body without a content type is sent as JSON.
+pub fn build_request(input: Input) -> incur.http.Request {
+    let url = incur.http.Url { scheme: "http", host: "localhost", path: "/" }.resolve(input.path)
+    // Parameters already in the path keep their encoding unless others join them.
+    if !input.query.list.is_empty() && incur.http.Url.parse(url) is .Some(parsed) {
+        let query = incur.http.SearchParams.parse(parsed.query)
+        for pair in input.query.list { query.set(pair.0, pair.1) }
+        url = incur.http.Url { query: query.to_text(), ..parsed.clone() }.to_text()
+    }
+    let headers = input.headers.clone()
+    if input.body.is_some() && headers.get("content-type").is_none() { headers.set("content-type", "application/json") }
+    incur.http.Request { url, method: input.method.clone(), headers, body: input.body.clone() }
+}
+
+/// Whether a response streams NDJSON.
+pub fn is_streaming(response: incur.http.Response) -> bool {
+    if response.headers.get("content-type") is .Some(kind) { kind == "application/x-ndjson" } else { false }
+}
+
+/// Parses a body as JSON, or returns it as a string.
+pub fn parse_body(body: str) -> incur.Value {
+    try { incur.json.parse(body)? } catch { incur.json.SyntaxError { .. } => .Str(body.clone()) }
+}
+
+/// Parses an NDJSON body: each non-blank line as JSON, or as a string.
+pub fn parse_lines(body: str) -> Vec<incur.Chunk> {
+    let out: Vec<incur.Chunk> = []
+    for raw in body.split("\n") {
+        let line = incur.js.trim(raw).to_owned()
+        if !line.is_empty() { out.push(.Data(parse_body(line))) }
+    }
+    out
+}
+
+/// Extracts `{ code, message }` from a failed response: a top-level `message` or an
+/// `{ error: { code, message } }` envelope, falling back to the status.
+pub fn parse_error(data: incur.Value, status: u16) -> incur.Value {
+    let code = "HTTP_$status"
+    let message = if data is .Str(text) { text.clone() } else { "HTTP $status" }
+    if data.get_view("error") is .Some(error) {
+        if incur.non_empty(error.get_str("code")) is .Some(given) { code = given.clone() }
+        if error.get_view("message") is .Some(given) { message = incur.json.to_text(given) }
+    }
+    if data.get_view("message") is .Some(given) { message = incur.json.to_text(given) }
+    let out = incur.Object.new()
+    out.put_str("code", code)
+    out.put_str("message", message)
+    .Object(out)
+}
+
+/// Returns help for a fetch-backed command.
+pub fn help(name: str, description: Option<str>) -> str {
+    let title = if incur.non_empty(description) is .Some(text) { "$name \u{2014} $text" } else { name.clone() }
+    """
+    $title
+
+    Usage: $name <path> [options]
+
+    Path segments are joined into the request URL path.
+
+    Options:
+      -X, --method <METHOD>     HTTP method (default: GET, POST if body present)
+      -H, --header "Key: Val"   Set a request header (repeatable)
+      -d, --data <json>          Request body (implies POST)
+          --body <json>          Request body (implies POST)
+      --<key> <value>            Query string parameter
+    """
+}

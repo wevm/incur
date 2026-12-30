@@ -1,0 +1,336 @@
+/// The `serve` loop: from argv to written output.
+namespace incur.cli
+
+/// What a caller of `Cli.serve_with` states instead of the process.
+pub struct Invocation {
+    /// The arguments after the program.
+    pub argv: Vec<str> = []
+    /// The path the program was started as. Its file name becomes the display name when it names the
+    /// CLI or an alias, and package detection walks up from it.
+    pub program: Option<str> = .None
+    /// Whether standard output is a terminal.
+    pub tty: bool = false
+}
+
+/// Runs the CLI with explicit arguments. Returns the exit code.
+pub fn incur.Cli.serve_with(move cli: incur.Cli, invocation: Invocation, run: (mut incur.Context) -> incur.Outcome) -> u8 needs { incur.Host } {
+    let display_name = cli.name.clone()
+    if invocation.program is .Some(program) {
+        let base = std.path.file_name(program) ?? ""
+        if cli.options.aliases.contains(base) { display_name = base }
+    }
+    let r = Runner { cli, display_name, program: invocation.program.clone(), timer: std.time.Timer.start(), human: invocation.tty }
+    serve(mut r, invocation.argv, run)
+    r.exit
+}
+
+/// Runs the CLI with the process arguments and returns the exit code. `run` handles every command
+/// that stores no handler; match on `c.route` to tell them apart.
+pub fn incur.Cli.serve(move cli: incur.Cli, run: (mut incur.Context) -> incur.Outcome) -> u8 needs { incur.Host } {
+    let argv: Vec<str> = []
+    while std.sys.Env.arg_bytes(argv.len()) is .Some(arg) { argv.push(std.text.from_utf8_lossy(arg.view_of())) }
+    let program: Option<str> = if std.sys.Env.arg0_bytes() is .Some(path) { .Some(std.text.from_utf8_lossy(path.view_of())) } else { .None }
+    cli.serve_with(Invocation { argv, program, tty: std.sys.Stdio.is_tty(1) }, run)
+}
+
+/// Adds the commands of the declared type `T` to the CLI and serves the process arguments. `run`
+/// receives the command the user entered.
+pub fn incur.serve<T: incur.Commands>(move cli: incur.Cli, run: (mut incur.Context, T) -> incur.Outcome) -> u8 needs { incur.Host } {
+    incur.Commands.declare<T>(mut cli)
+    cli.serve({ mut c => {
+        let command: T = incur.Commands.read(c, c.route)
+        run(mut c, command)
+    } })
+}
+
+/// The built-in flag names that global options may not use.
+priv const RESERVED: [str; 15] = [
+    "fullOutput", "format", "json", "llms", "llmsFull", "mcp", "help", "incurBinaryApply", "incurUpdateCheck", "version", "schema", "filterOutput",
+    "tokenLimit", "tokenOffset", "tokenCount",
+]
+
+/// Refuses global options that collide with built-in flags.
+priv fn check_globals(cli: incur.Cli) fails { incur.Error } {
+    let .Some(globals) = cli.options.globals else { return }
+    let reserved: Vec<str> = [name.clone() for name in RESERVED]
+    if cli.options.update.is_some() { reserved.push("update") }
+    if config_flag(cli) is .Some(flag) && !flag.is_empty() {
+        reserved.push("no${std.text.ascii_upper_str(flag[0..1].clone())}${flag[1..]}")
+        reserved.push(flag)
+    }
+    for f in globals.fields() {
+        if reserved.contains(f.name) { fail incur.Error.new("Global option '${f.name}' conflicts with a built-in flag. Choose a different name.") }
+    }
+    for f in globals.fields() {
+        if f.alias == .Some("h") { fail incur.Error.new("Global alias '-h' for '${f.name}' conflicts with a built-in short flag. Choose a different alias.") }
+    }
+}
+
+/// Refuses command options that collide with global options.
+priv fn check_commands(commands: [incur.Named], globals: incur.Type, prefix: str) fails { incur.Error } {
+    for named in commands {
+        let path = if prefix.is_empty() { named.name.clone() } else { "$prefix ${named.name}" }
+        match named.entry {
+            .Command(command) => check_options(path, command.get().options, globals)?,
+            .Group(group) => {
+                if group.get().options.root is .Some(root) { check_options(path, root.options, globals)? }
+                check_commands(group.get().commands, globals, path)?
+            }
+            .Alias(_) | .Gateway(_) => {}
+        }
+    }
+}
+
+priv fn check_options(path: str, options: Option<incur.Type>, globals: incur.Type) fails { incur.Error } {
+    let .Some(ty) = options else { return }
+    for f in ty.fields() {
+        if globals.field(f.name).is_some() { fail incur.Error.new("Command '$path' option '${f.name}' conflicts with a global option. Choose a different name.") }
+    }
+    for f in ty.fields() {
+        if f.alias is .Some(short) && globals.fields().any({ global => global.alias == .Some(short.clone()) }) {
+            fail incur.Error.new("Command '$path' alias '-$short' for '${f.name}' conflicts with a global alias. Choose a different alias.")
+        }
+    }
+}
+
+/// The name of the flag that selects a config file.
+priv fn config_flag(cli: incur.Cli) -> Option<str> { if cli.options.config is .Some(config) { config.flag.clone() } else { .None } }
+
+/// Serves one invocation.
+priv fn serve(mut r: Runner, argv: [str], run: (mut incur.Context) -> incur.Outcome) needs { incur.Host } {
+    if std.sys.Env.var("COMPLETE") is .Some(shell) { return complete(r, shell, argv) }
+    try { serve_checked(mut r, argv, run)? } catch { e => early_error(mut r, e) }
+}
+
+/// Serves one invocation. Failures happen before a command resolves.
+priv fn serve_checked(mut r: Runner, argv: [str], run: (mut incur.Context) -> incur.Outcome) needs { incur.Host } fails { incur.Error } {
+    check_globals(r.cli)?
+    r.flags = extract_flags(argv, config_flag(r.cli), r.cli.options.update.is_some())?
+    if r.flags.format.is_some() { r.human = false }
+    let tokens = r.flags.rest.clone()
+    let globals = incur.Value.empty_object()
+    if r.cli.options.globals is .Some(ty) {
+        let parsed = incur.parser.parse_globals(tokens, ty, .Unknown)?
+        tokens = parsed.rest.clone()
+        globals = parsed.values.clone()
+    }
+
+    // Generated groups load only when this invocation can reach them: by name, or through
+    // tree-wide modes.
+    let first = if tokens.is_empty() { "" } else { tokens[0].clone() }
+    let manifest = r.flags.llms || r.flags.llms_full
+    let everything = r.flags.mcp || (manifest && tokens.is_empty()) || (!tokens.is_empty() && (first == r.cli.name || find_builtin(r.cli, first).is_some()))
+    r.cli.load(if everything { .None } else { .Some(first) })?
+    if r.cli.options.globals is .Some(ty) { check_commands(r.cli.commands, ty, "")? }
+
+    if r.flags.update_check {
+        if r.cli.options.update is .Some(update) { incur.update.refresh(r.cli.name, update, r.cli.options.version, r.program) }
+        return
+    }
+    // --help takes precedence over --update.
+    if r.flags.update && !r.flags.help { return install_update(mut r)? }
+    if r.flags.mcp {
+        // Globals passed to the server apply to every call. Only those are validated: a required
+        // global may still come with each call.
+        let passed = incur.Object.new()
+        if r.cli.options.globals is .Some(ty) && globals is .Object(raw) && incur.parser.parse_passed_globals(ty, raw)? is .Object(valid) { passed = valid.clone() }
+        incur.mcp.serve_stdio(r.cli, incur.mcp.Defaults { globals: passed, config: load_config(r)? }, run)?
+        return
+    }
+
+    let builtin = builtin_at(r.cli, tokens)
+    let quiet = manifest || r.flags.schema || r.flags.help || r.flags.version || (builtin is .Some(b) && b.0 != "completions")
+    if r.cli.options.sync.is_some() && !quiet { r.notice = incur.sync.stale_notice(r.cli, r.display_name, r.program) }
+    if manifest { return write_manifest(r, tokens) }
+    if builtin is .Some(b) { return run_builtin(mut r, b.0, tokens[b.1 + 1..], argv, run)? }
+    if r.flags.version && !r.flags.help && r.cli.options.version is .Some(version) { return write_line(version) }
+
+    let root = root_target(r.cli, tokens.is_empty())
+    if tokens.is_empty() {
+        let shows_help = if root is .Some(target) { r.human && needs_arguments(target) } else { true }
+        if shows_help {
+            if !r.flags.help { write_banner(r) }
+            return write_line(cli_help(r))
+        }
+    }
+    let target: Target = if tokens.is_empty() && root is .Some(found) { .Run(found.clone()) } else { resolve(r.cli, tokens) }
+    if r.flags.help { return write_line(target_help(r, target)) }
+    if r.flags.schema { return write_schema(mut r, target) }
+    if target is .Group { commands, description, path } {
+        return write_line(incur.help.format_root("${r.cli.name} $path", incur.help.Options {
+            commands: help_entries(commands), description: description.clone(), hide_skills: false, hide_update: false, ..help_options(r),
+        }))
+    }
+    if r.human { add_update_notice(mut r) }
+
+    // A token that is not a typo of a known command is input for the root command or handler. A
+    // token starting with `/` is a request path, never a mistyped command.
+    if target is .Unknown { token, commands, path } && path.is_empty() && root is .Some(found) {
+        let candidates = names(commands)
+        candidates.append_cloned(builtin_names(r.cli))
+        if token.starts_with("/") || suggest(token, candidates).is_none() { target = .Run(found.clone()) }
+    }
+    match target {
+        .Unknown { token, commands, path } => write_not_found(mut r, token, commands, path, argv),
+        .Run(resolved) => run_target(mut r, resolved, run)?,
+        .Group { .. } => {}
+    }
+}
+
+/// What runs without a subcommand: the root command or the root HTTP handler. The handler wins when
+/// there are tokens, which form its request.
+priv fn root_target(cli: incur.Cli, bare: bool) -> Option<Resolved> {
+    let command = cli.root_command()
+    if cli.options.fetch is .Some(source) && !(bare && command.is_some()) {
+        let gateway = incur.Gateway { fetch: source.clone(), description: cli.options.description.clone() }
+        return .Some(Resolved { action: .Gateway(gateway), path: cli.name.clone() })
+    }
+    if command is .Some(root) { .Some(Resolved { action: .Command(root.clone()), policy: root.output_policy, path: cli.name.clone() }) } else { .None }
+}
+
+/// Whether a command has a required positional argument.
+priv fn needs_arguments(target: Resolved) -> bool {
+    let .Command(command) = target.action else { return false }
+    let .Some(args) = command.args else { return false }
+    for f in args.fields() { if !f.ty.is_optional() { break true } } else { false }
+}
+
+/// Writes the banner when its mode matches the reader.
+priv fn write_banner(r: Runner) needs { std.sys.Stdio } {
+    let .Some(banner) = r.cli.options.banner else { return }
+    let shown = match banner.mode { .All => true, .Human => r.human, .Agent => !r.human }
+    if shown && !banner.text.is_empty() { write_line(banner.text) }
+}
+
+/// Loads the config tree unless `--no-config` turned it off.
+priv fn load_config(r: Runner) -> Option<incur.Value> needs { std.sys.Env, std.sys.Fs } fails { incur.Error } {
+    if r.flags.config_disabled { .None } else { r.cli.load_config(r.flags.config_path)? }
+}
+
+/// Runs a command or sends a request, and writes the result.
+priv fn run_target(mut r: Runner, target: Resolved, run: (mut incur.Context) -> incur.Outcome) needs { incur.Host } fails { incur.Error } {
+    let (own_format, options) = match target.action {
+        .Command(command) => (command.format, command.options.clone()),
+        .Gateway(_) => (Option<incur.Format>.None, Option<incur.Type>.None),
+    }
+    let policy = first_policy(target.policy, r.cli.options.output_policy)
+    let output = Output {
+        path: target.path.clone(),
+        format: r.flags.format ?? own_format ?? r.cli.options.format ?? incur.Format.Toon,
+        render: !(r.human && policy == .Some(.AgentOnly)),
+    }
+    let argv = r.flags.rest.clone()
+    let globals = incur.Value.empty_object()
+    if r.cli.options.globals is .Some(ty) {
+        let parsed = incur.parser.parse_globals(argv, ty, .Known(options), true)?
+        argv = parsed.rest.clone()
+        globals = parsed.values.clone()
+    }
+    argv = argv[std.num.min(target.depth, argv.len())..].to_vec()
+    let c = incur.Context {
+        agent: !r.human,
+        command: target.path.clone(),
+        route: if target.depth == 0 { "" } else { r.cli.route(target.path) },
+        display_name: r.display_name.clone(),
+        format: output.format,
+        format_explicit: r.flags.format.is_some(),
+        globals,
+    }
+    match target.action {
+        .Command(command) => run_command(mut r, command, target.middleware, output, argv, mut c, run),
+        .Gateway(gateway) => run_gateway(mut r, gateway, target.middleware, output, argv, mut c),
+    }
+}
+
+priv fn run_command(
+    mut r: Runner, command: incur.Command, middleware: [fn(mut incur.Context) -> Option<incur.Error>], move output: Output, move argv: Vec<str>,
+    mut c: incur.Context, run: (mut incur.Context) -> incur.Outcome,
+) needs { incur.Host } {
+    if r.human { warn_deprecated(argv, command.options) }
+    let defaults: Option<incur.Object> = try { config_defaults(r, output.path)? } catch { e => return write_failure(mut r, output, e) }
+    if is_incremental(r, output) { c.live = .Some(live_stream(r, output)) }
+    let outcome = incur.execute(r.cli, command, middleware, .Argv { tokens: argv, defaults }, mut c, run)
+    match outcome {
+        .Stream { chunks, cta } => write_stream(mut r, output, chunks, cta),
+        .Data { value, cta } => {
+            // A filter reshapes the data, so only the default format renders it.
+            if r.flags.filter.is_none() { output.renderer = command.render }
+            let block = incur.FormattedCtaBlock.from_block(r.display_name, cta)
+            write_result(mut r, output, true, value.clone(), block)
+        }
+        .Failure(e) => if r.human && !e.field_errors.is_empty() { write_validation_help(mut r, command, output.path, e) } else { write_failure(mut r, output, e) },
+    }
+}
+
+priv fn config_defaults(r: Runner, path: str) -> Option<incur.Object> needs { std.sys.Env, std.sys.Fs } fails { incur.Error } {
+    if load_config(r)? is .Some(config) { incur.config_section(config, r.cli.name, path)? } else { .None }
+}
+
+/// Sends an invocation as an HTTP request, after CLI and group middleware, and writes the response.
+priv fn run_gateway(
+    mut r: Runner, gateway: incur.Gateway, middleware: [fn(mut incur.Context) -> Option<incur.Error>], output: Output, argv: [str], mut c: incur.Context,
+) needs { incur.Host } {
+    try {
+        incur.run_middleware(r.cli, middleware, mut c)?
+        let input = incur.fetch.parse_argv(argv)?
+        if gateway.base_path is .Some(prefix) { input.path = "$prefix${input.path}" }
+        let response = try { incur.fetch.send(gateway.fetch, incur.fetch.build_request(input))? } catch { incur.FetchFailed {} => fail incur.Error.new("fetch failed") }
+        if incur.fetch.is_streaming(response) { return write_stream(mut r, output, incur.fetch.parse_lines(response.body), .None) }
+        let data = incur.fetch.parse_body(response.body)
+        if response.is_ok() { return write_result(mut r, output, true, .Some(data), .None) }
+        write_result(mut r, output, false, .Some(incur.fetch.parse_error(data, response.status)), .None)
+        r.exit = 1
+    } catch { e => write_failure(mut r, output, e) }
+}
+
+/// Warns about deprecated options in argv.
+priv fn warn_deprecated(argv: [str], options: Option<incur.Type>) needs { std.sys.Stdio } {
+    let .Some(ty) = options else { return }
+    let flags: Vec<(str, str)> = [(incur.js.to_kebab(f.name), f.alias.clone() ?? "") for f in ty.fields() if f.ty.deprecated]
+    for token in argv {
+        if token.starts_with("--") {
+            let name = token.split("=")[0][2..].clone()
+            for flag in flags { if name == flag.0 || name == "no-${flag.0}" { warn("Warning: --${flag.0} is deprecated") } }
+        } else if token.len() >= 2 && token.starts_with("-") {
+            for i in 1..token.len() {
+                for flag in flags { if !flag.1.is_empty() && token.byte(i) == flag.1.byte(0) { warn("Warning: --${flag.0} is deprecated") } }
+            }
+        }
+    }
+}
+
+/// Reports an unknown command.
+priv fn write_not_found(mut r: Runner, token: str, commands: [incur.Named], path: str, argv: [str]) needs { std.sys.Clock, std.sys.Stdio } {
+    let parent = if path.is_empty() { r.cli.name.clone() } else { "${r.cli.name} $path" }
+    let candidates = names(commands)
+    if path.is_empty() { candidates.append_cloned(builtin_names(r.cli)) }
+    let suggestion = suggest(token, candidates)
+    let e = not_found(token, parent, suggestion)
+    let cta = not_found_cta(r.cli.name, argv, token, suggestion, "$parent --help")
+    if r.human && !r.flags.full_output {
+        write_line(e.to_human())
+        if merge(.Some(cta), r.notice) is .Some(block) { write_line(block.to_human()) }
+    } else {
+        // An unknown command has no format of its own.
+        write_result(mut r, Output { path: token.clone(), format: r.flags.format ?? r.cli.options.format ?? incur.Format.Toon }, false, .Some(e.to_value()), .Some(cta))
+    }
+    r.exit = 1
+}
+
+priv fn did_you_mean(suggestion: Option<str>) -> str { if suggestion is .Some(name) { " Did you mean '$name'?" } else { "" } }
+
+priv fn not_found(token: str, parent: str, suggestion: Option<str>) -> incur.Error {
+    incur.Error { code: "COMMAND_NOT_FOUND", message: "'$token' is not a command for '$parent'.${did_you_mean(suggestion)}" }
+}
+
+/// Suggests the corrected command line, then help.
+priv fn not_found_cta(name: str, argv: [str], token: str, suggestion: Option<str>, help: str) -> incur.FormattedCtaBlock {
+    let commands: Vec<incur.FormattedCta> = []
+    if suggestion is .Some(fixed) {
+        let line = std.text.join([if word == token { fixed.clone() } else { word.clone() } for word in argv], " ")
+        commands.push(incur.FormattedCta { command: "$name $line" })
+    }
+    commands.push(incur.FormattedCta { command: help.clone(), description: .Some("see all available commands") })
+    let label = if commands.len() == 1 { "Suggested command:" } else { "Suggested commands:" }
+    incur.FormattedCtaBlock { commands, description: label }
+}

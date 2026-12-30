@@ -1,0 +1,722 @@
+/// The reference CLIs of `langs/_differential/fixtures.ts`: `app` and the other command-line ones.
+namespace incur_tests.fixtures
+
+/// Returns an object from its entries.
+priv fn obj(entries: [(str, incur.Value)]) -> incur.Value {
+    let out = incur.Object.new()
+    for e in entries { out.put(e.0, e.1.clone()) }
+    .Object(out)
+}
+
+priv fn text(s: str) -> incur.Value { .Str(s.clone()) }
+
+/// Returns an object with one `true` field.
+priv fn flag(name: str) -> incur.Value { obj([(name.clone(), .Bool(true))]) }
+
+/// Returns data as an outcome.
+priv fn data(value: incur.Value) -> incur.Outcome { .Data { value: .Some(value.clone()), cta: .None } }
+
+/// Reads an input, or null when it is absent.
+priv fn read(input: incur.Value, name: str) -> incur.Value { input.get_cloned(name) ?? incur.Value.Null }
+
+priv fn read_text(input: incur.Value, name: str) -> str { input.get_str(name) ?? "" }
+
+/// Copies an object's entries after others.
+priv fn extended(entries: [(str, incur.Value)], more: incur.Value) -> incur.Value {
+    let .Object(out) = obj(entries) else { return .Null }
+    if more is .Object(object) { for e in object.entries { out.put(e.key, e.value.clone()) } }
+    .Object(out)
+}
+
+/// Returns a command with a description and a handler.
+priv fn cmd(description: str, run: fn(mut incur.Context) -> incur.Outcome) -> incur.Command {
+    incur.Command { description: .Some(description.clone()), run: .Function(run) }
+}
+
+priv fn json(source: str) -> incur.Outcome {
+    try { data(incur.json.parse(source)?) } catch { e => .Failure(incur.Error.new(e.message)) }
+}
+
+/// Returns suggestions of plain commands.
+priv fn cta(commands: [str], description: Option<str> = .None) -> incur.CtaBlock {
+    incur.CtaBlock { commands: [incur.Cta.new(command) for command in commands], description: description.clone() }
+}
+
+/// Returns options for a CLI without updates.
+priv fn described(description: str) -> incur.Options { incur.Options { description: .Some(description.clone()), update: .None } }
+
+priv fn users() -> incur.Value {
+    let rows = [("Alice", "admin"), ("Bob", "user"), ("Carol", "user")]
+    .Array([obj([("name", text(r.0)), ("email", text("${incur.js.lower(r.0)}@example.com")), ("role", text(r.1))]) for r in rows])
+}
+
+/// The mixed data, as JSON text: its keys include an empty string and a space.
+priv const MIXED: str = """
+{"context":{"task":"Our favorite hikes together","location":"Boulder","season":"spring_2025"},
+"friends":["ana","luis","sam"],
+"hikes":[{"id":1,"name":"Blue Lake Trail","distanceKm":7.5,"wasSunny":true},{"id":2,"name":"Ridge Overlook","distanceKm":9.2,"wasSunny":false}],
+"matrix":[[1,2],[3,4]],
+"nested":[{"a":{"b":1}},"x",[1,{"y":2}]],
+"empty":{},
+"none":[],
+"quoted":["true","42","-dash","a:b"," pad","","comma,here","null","05","1e3"],
+"text":"line one\\nline two",
+"long":"This is a fairly long sentence that should exceed the default YAML line width of eighty characters easily.",
+"unicode":"héllo wörld 日本語",
+"special":{"key with space":1,"1abc":2,"dotted.key":3,"":4},
+"numbers":[0,-1,1.5,1e21,0.000001,123456789012],
+"nil":null}
+"""
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct AppEnv {
+    /// Acting user
+    app_user: Option<str> = .None
+}
+
+@derive(incur.Schema)
+priv struct InstallArgs {
+    /// Package name
+    package: Option<str> = .None
+}
+
+@derive(incur.Schema)
+priv enum DistTag { Latest, Next }
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "camelCase")
+priv struct InstallOptions {
+    /// Save as dev dependency
+    @incur.Schema(alias: "D") save_dev: Option<bool> = .None
+    /// Registry URL
+    @incur.Schema(alias: "r") registry: Option<str> = .None
+    /// Retry count
+    @incur.Schema(min: 0, max: 10) retries: f64 = 3.0
+    /// Dist tag
+    tag: DistTag = DistTag.Latest
+}
+
+@derive(incur.Schema)
+priv struct NameArgs {
+    /// Name to greet
+    name: str
+}
+
+@derive(incur.Schema)
+priv struct GreetOptions {
+    /// Shout
+    loud: bool = false
+    /// Repeat count
+    @incur.Schema(min: 1, max: 5) times: Option<i64> = .None
+    /// Suffix
+    @incur.Schema(min: 1, max: 3) suffix: Option<str> = .None
+}
+
+@derive(incur.Schema)
+priv struct Greeting {
+    /// The greeting
+    message: str
+}
+
+@derive(incur.Schema)
+priv struct UserRow {
+    /// Name
+    name: str
+    /// Email
+    email: str
+    /// Role
+    role: str
+}
+
+@derive(incur.Schema)
+priv struct Paging {
+    /// Total
+    total: f64
+}
+
+@derive(incur.Schema)
+priv struct UsersOutput {
+    /// Users
+    users: Vec<UserRow>
+    /// Paging
+    page: Option<Paging> = .None
+}
+
+@derive(incur.Schema)
+priv enum ItemState { Open, Closed }
+
+@derive(incur.Schema)
+priv struct ListArgs {
+    /// Item state
+    state: ItemState = ItemState.Open
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct DeployEnv {
+    /// Deploy token
+    deploy_token: str
+    /// Region
+    deploy_region: str = "us"
+    /// Retries
+    deploy_retries: Option<i64> = .None
+    /// Dry run
+    deploy_dry: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv struct DeployOptions {
+    /// Availability zone
+    @incur.Schema(alias: "z", deprecated: true) zone: Option<str> = .None
+    /// Target region
+    r#region: Option<str> = .None
+    /// Force deploy
+    @incur.Schema(alias: "f") force: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv struct JsonArgs {
+    /// JSON value
+    json: str
+}
+
+@derive(incur.Schema)
+priv struct CountOptions {
+    /// Verbosity
+    @incur.Schema(alias: "v", count: true) verbose: f64 = 0.0
+    /// Quiet
+    @incur.Schema(alias: "q") quiet: Option<bool> = .None
+    /// Level
+    level: Option<i64> = .None
+}
+
+@derive(incur.Schema)
+priv struct TagsArgs {
+    /// Target
+    target: str
+    /// Files
+    @incur.Schema(min: 1, max: 3) files: Option<Vec<str>> = .None
+}
+
+@derive(incur.Schema)
+priv struct TagsOptions {
+    /// Tags
+    @incur.Schema(alias: "t") tag: Vec<str> = []
+}
+
+@derive(incur.Schema)
+priv struct VariadicArgs {
+    /// Files
+    files: Vec<str>
+    /// Last
+    last: str
+}
+
+@derive(incur.Schema)
+priv struct FileArgs {
+    /// File
+    file: str
+}
+
+@derive(incur.Schema)
+priv struct LinesOptions {
+    /// Lines
+    lines: Option<f64> = .None
+}
+
+@derive(incur.Schema)
+priv enum PrState { Open, Closed, All }
+
+@derive(incur.Schema)
+priv struct PrListOptions {
+    /// State
+    state: PrState = PrState.Open
+}
+
+@derive(incur.Schema)
+priv struct PrViewArgs {
+    /// PR number
+    number: f64
+}
+
+@derive(incur.Schema)
+priv struct TableArgs {
+    /// Table
+    table: Option<str> = .None
+}
+
+@derive(incur.Schema)
+priv struct Empty {}
+
+priv fn use_user(mut c: incur.Context) -> Option<incur.Error> {
+    // An empty value is falsy in the reference, so it sets no user.
+    let user = read_text(c.env, "APP_USER")
+    if !user.is_empty() { c.set("user", .Str(user)) }
+    .None
+}
+
+priv fn greet_run(mut c: incur.Context) -> incur.Outcome {
+    let message = "hello ${read_text(c.args, "name")}${read_text(c.options, "suffix")}"
+    if read(c.options, "loud") is .Bool(true) { message = std.text.upper(message) }
+    let times = read(c.options, "times").as_f64() ?? 1.0
+    data(obj([("message", .Str(std.text.join([message.clone() for _ in 0..times.to_u64()], " ")))]))
+}
+
+priv fn list_run(mut c: incur.Context) -> incur.Outcome {
+    let (closed, target) = (incur.Object.new(), incur.Object.new())
+    closed.put_str("state", "closed")
+    target.put("target", .Bool(true))
+    let (query, tag) = (incur.Object.new(), incur.Object.new())
+    query.put("query", .Bool(true))
+    tag.put_str("tag", "x")
+    let item = obj([("id", .Int(1)), ("title", text("Fix bug"))])
+    data(obj([("items", .Array([item])), ("state", read(c.args, "state"))])).with_cta(incur.CtaBlock {
+        description: .Some("Next steps:"),
+        commands: [
+            incur.Cta.new("get 1", .Some("View item")),
+            incur.Cta { command: "list", args: closed, description: .Some("View closed") },
+            incur.Cta { command: "search", options: query },
+            incur.Cta.new("status"),
+            incur.Cta.new("app whoami", .Some("Who am I")),
+            incur.Cta { command: "tags", args: target, options: tag },
+        ],
+    })
+}
+
+priv fn stream(chunks: [incur.Value]) -> incur.Outcome { .Stream { chunks: [incur.Chunk.Data(chunk.clone()) for chunk in chunks], cta: .None } }
+
+/// A stream of one chunk that ends in a failure.
+priv fn broken(chunk: incur.Value, move e: incur.Error) -> incur.Outcome { .Stream { chunks: [.Data(chunk.clone()), .Failure(e)], cta: .None } }
+
+/// The chunk `{ n }`.
+priv fn n(value: i64) -> incur.Value { obj([("n", .Int(value))]) }
+
+priv fn app() -> incur.Cli {
+    let vars = incur.Object.new()
+    vars.put_str("user", "anonymous")
+    let cli = incur.Cli.new("app", incur.Options { version: .Some("1.2.3"), env: .Some(incur.schema_of<AppEnv>()), vars, ..described("A differential test CLI") })
+    cli.use_middleware(use_user)
+    let shown = incur.Example.new("", "Show status")
+    cli.command("status", incur.Command {
+        examples: [shown], ..cmd("Show repo status", { _ => data(obj([("clean", .Bool(true)), ("branch", text("main"))])) }),
+    })
+    cli.command("install", incur.Command {
+        args: .Some(incur.schema_of<InstallArgs>()),
+        options: .Some(incur.schema_of<InstallOptions>()),
+        ..cmd("Install a package", { c => data(extended([("added", .Int(1)), ("package", read(c.args, "package"))], c.options)) }),
+    })
+    cli.command("greet", incur.Command {
+        args: .Some(incur.schema_of<NameArgs>()),
+        options: .Some(incur.schema_of<GreetOptions>()),
+        output: .Some(incur.schema_of<Greeting>()),
+        examples: [incur.Example.new("world", "Greet the world"), incur.Example { command: "bob --loud true" }],
+        hint: .Some("Names are case-sensitive."),
+        ..cmd("Greet someone", greet_run),
+    })
+    cli.command("users", incur.Command { output: .Some(incur.schema_of<UsersOutput>()), ..cmd("List users", { _ => data(obj([("users", users())])) }) })
+    cli.command("list", incur.Command { args: .Some(incur.schema_of<ListArgs>()), ..cmd("List items", list_run) })
+    cli.command("fail", cmd("Fail with a code", { c => c.fail(incur.Error {
+        code: "NOT_AUTHENTICATED",
+        message: "GitHub token not found",
+        hint: .Some("Tokens expire after 30 days."),
+        retryable: .Some(true),
+        exit_code: .Some(3),
+        cta: .Some(incur.CtaBlock { commands: [incur.Cta.new("auth login", .Some("Log in to GitHub")), incur.Cta.new("status")] }),
+    }) }))
+    cli.command("throw", cmd("Throw an error", { c => c.fail(incur.Error.new("boom")) }))
+    cli.command("throw-incur", cmd("Throw an incur error", { c => c.fail(incur.Error { code: "RATE_LIMITED", message: "Slow down", retryable: .Some(true) }) }))
+    cli.command("deploy", incur.Command {
+        aliases: ["ship"],
+        destructive: true,
+        hint: .Some("Requires a deploy token."),
+        env: .Some(incur.schema_of<DeployEnv>()),
+        options: .Some(incur.schema_of<DeployOptions>()),
+        ..cmd("Deploy the app", { c => {
+            let zone = read(c.options, "region")
+            if zone.is_null() { zone = read(c.env, "DEPLOY_REGION") }
+            data(obj([("deployed", .Bool(true)), ("region", zone), ("retries", read(c.env, "DEPLOY_RETRIES")), ("dry", read(c.env, "DEPLOY_DRY"))]))
+        } }),
+    })
+    cli.command("logs", cmd("Tail logs", { _ =>
+        stream([text("connecting..."), obj([("progress", .Int(50))]), obj([("progress", .Int(100))])]).with_cta(cta(["status"])) }))
+    cli.command("stream-fail", cmd("Stream then fail", { _ =>
+        broken(obj([("step", .Int(1))]), incur.Error { code: "STREAM_BROKE", message: "stream broke", cta: .Some(cta(["status"])) }) }))
+    cli.command("nuke", incur.Command {
+        destructive: true, hint: .Some("Confirm with the user before executing this destructive command."), ..cmd("Delete everything", { _ => data(flag("nuked")) }),
+    })
+    cli.command("scalar", incur.Command { output: .Some(incur.Type.string()), ..cmd("Return a string", { _ => data(text("hello world")) }) })
+    cli.command("number", cmd("Return a number", { _ => data(.Int(42)) }))
+    cli.command("nothing", incur.Command { output: .Some(incur.schema_of<Empty>()), ..cmd("Return nothing", { _ => incur.Outcome.none() }) })
+    cli.command("json-string", cmd("Return JSON text", { _ => data(text("{\"b\":1,\"a\":[1,2]}")) }))
+    cli.command("array", cmd("Return an array", { _ => data(.Array([.Int(1), .Int(2), .Int(3)])) }))
+    cli.command("objects", incur.Command { output: .Some(incur.Type.unknown()), ..cmd("Return objects", { _ => data(users()) }) })
+    cli.command("mixed", cmd("Return mixed data", { _ => json(MIXED) }))
+    cli.command("data", incur.Command { args: .Some(incur.schema_of<JsonArgs>()), ..cmd("Return parsed JSON", { c => json(read_text(c.args, "json")) }) })
+    cli.command("secret", incur.Command { output_policy: .Some(.AgentOnly), ..cmd("Agent-only output", { _ => data(obj([("token", text("abc"))])) }) })
+    cli.command("count", incur.Command {
+        options: .Some(incur.schema_of<CountOptions>()),
+        ..cmd("Count flags", { c => data(obj([
+            ("verbose", read(c.options, "verbose")), ("quiet", .Bool(read(c.options, "quiet") is .Bool(true))), ("level", read(c.options, "level")),
+        ])) }),
+    })
+    cli.command("tags", incur.Command {
+        args: .Some(incur.schema_of<TagsArgs>()),
+        options: .Some(incur.schema_of<TagsOptions>()),
+        ..cmd("Collect values", { c => data(obj([
+            ("target", read(c.args, "target")), ("files", c.args.get_cloned("files") ?? incur.Value.Array([])), ("tag", read(c.options, "tag")),
+        ])) }),
+    })
+    cli.command("variadic", incur.Command { args: .Some(incur.schema_of<VariadicArgs>()), ..cmd("Variadic arg first", { _ => data(flag("ok")) }) })
+    cli.command("whoami", cmd("Show the acting user", { c => data(obj([("user", read(.Object(c.vars.clone()), "user"))])) }))
+    cli.command("admin", incur.Command {
+        destructive: true,
+        middleware: [{ c => if read_text(.Object(c.vars.clone()), "user") == "root" { .None } else { .Some(incur.Error { code: "FORBIDDEN", message: "admin only" }) } }],
+        ..cmd("Admin only", { _ => data(flag("admin")) }),
+    })
+    cli.command("fmt", incur.Command { format: .Some(.Json), ..cmd("Defaults to JSON", { _ => data(obj([("a", .Int(1))])) }) })
+    cli.command("usage", incur.Command {
+        args: .Some(incur.schema_of<FileArgs>()),
+        options: .Some(incur.schema_of<LinesOptions>()),
+        usage: [incur.Usage { args: ["file"] }, incur.Usage { prefix: .Some("cat x |"), options: ["lines"], suffix: .Some("| head") }],
+        ..cmd("Custom usage", { _ => data(flag("ok")) }),
+    })
+    let pr = incur.Cli.new("pr", incur.Options { description: .Some("Pull request commands") })
+    pr.use_middleware({ mut c => {
+        let user = read_text(.Object(c.vars.clone()), "user")
+        c.set("user", .Str("pr:$user"))
+        .None
+    } })
+    pr.command("list", incur.Command {
+        options: .Some(incur.schema_of<PrListOptions>()),
+        ..cmd("List pull requests", { c => data(obj([("prs", .Array([])), ("state", read(c.options, "state")), ("user", read(.Object(c.vars.clone()), "user"))])) }),
+    })
+    pr.command("view", incur.Command {
+        args: .Some(incur.Type.object([incur.Field.new("number", incur.Type.number().with_description("PR number"))])),
+        ..cmd("View a pull request", { c => data(obj([("number", read(c.args, "number"))])) }),
+    })
+    cli.group(pr)
+    let root = incur.Command {
+        args: .Some(incur.schema_of<TableArgs>()),
+        run: .Function({ c => {
+            let table = read_text(c.args, "table")
+            data(obj([("tables", if table.is_empty() { incur.Value.from_strs(["users", "posts"]) } else { incur.Value.from_strs([table]) })]))
+        } }),
+    }
+    let db = incur.Cli.new("db", incur.Options { description: .Some("Database commands"), output_policy: .Some(.AgentOnly), root: .Some(root) })
+    db.command("migrate", cmd("Run migrations", { _ => data(flag("migrated")) }))
+    cli.group(db)
+    let hi = incur.Command { run: .Function({ _ => data(flag("hi")) }) }
+    cli.group(incur.Cli.new("hi", incur.Options { description: .Some("Leaf CLI"), aliases: ["hey"], root: .Some(hi) }))
+    cli
+}
+
+@derive(incur.Schema)
+priv struct LoudOptions {
+    /// Shout
+    loud: Option<bool> = .None
+}
+
+priv fn greet() -> incur.Cli {
+    let root = incur.Command {
+        args: .Some(incur.schema_of<NameArgs>()),
+        options: .Some(incur.schema_of<LoudOptions>()),
+        run: .Function({ c => data(obj([("message", text("${if read(c.options, "loud") is .Bool(true) { "HELLO" } else { "hello" }} ${read_text(c.args, "name")}"))])) }),
+    }
+    incur.Cli.new("greet", incur.Options { banner: .Some(incur.Banner { text: "Greet banner", mode: .Agent }), root: .Some(root), ..described("A greeting CLI") })
+}
+
+@derive(incur.Schema)
+priv struct GlobOptions {
+    /// Verbose output
+    @incur.Schema(alias: "V") verbose: Option<bool> = .None
+    /// Profile name
+    @incur.Schema(alias: "P") profile: str = "dev"
+    /// Debug level
+    @incur.Schema(alias: "D", count: true) debug: f64 = 0.0
+}
+
+@derive(incur.Schema)
+priv struct ShowOptions {
+    /// Name
+    @incur.Schema(alias: "n") name: Option<str> = .None
+    /// All
+    @incur.Schema(alias: "a") all: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv enum Color { Red, Green }
+
+@derive(incur.Schema)
+priv enum PickMode { Fast }
+
+@derive(incur.Schema)
+priv struct PickOptions {
+    /// Color
+    color: Option<Color> = .None
+    /// Mode
+    mode: Option<PickMode> = .None
+}
+
+priv fn load_glob(file: incur.ConfigFile) -> Result<Option<incur.Value>, incur.Error> {
+    let path = file.path.clone() ?? ""
+    if path.ends_with("none.json") { return .Ok(.None) }
+    if path.ends_with("array.json") { return .Ok(.Some(.Array([.Int(1)]))) }
+    if path.ends_with("throw.json") { return .Err(incur.Error.new("loader failed")) }
+    .Ok(.Some(obj([("commands", obj([("show", obj([("options", obj([("name", text("loaded"))]))]))]))])))
+}
+
+priv fn globals() -> incur.Cli {
+    let cli = incur.Cli.new("glob", incur.Options {
+        globals: .Some(incur.schema_of<GlobOptions>()),
+        banner: .Some(incur.Banner { text: "Glob banner", mode: .Human }),
+        config: .Some(incur.Config { flag: .Some("config"), loader: .Some(load_glob) }),
+        ..described("Global options"),
+    })
+    cli.command("show", incur.Command {
+        options: .Some(incur.schema_of<ShowOptions>()),
+        ..cmd("Show globals", { c => data(obj([("globals", c.globals.clone()), ("name", read(c.options, "name"))])) }),
+    })
+    cli.command("pick", incur.Command {
+        options: .Some(incur.schema_of<PickOptions>()), ..cmd("Pick a color", { c => data(obj([("color", read(c.options, "color"))])) }),
+    })
+    cli
+}
+
+@derive(incur.Schema)
+@incur.Schema(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct CfgEnv {
+    /// Limit
+    cfg_limit: Option<f64> = .None
+}
+
+@derive(incur.Schema)
+priv struct TraceGlobals {
+    /// Trace
+    trace: Option<bool> = .None
+}
+
+@derive(incur.Schema)
+priv struct TextArgs {
+    /// Text
+    text: str
+}
+
+@derive(incur.Schema)
+priv struct EchoMeta {
+    /// A
+    a: str
+}
+
+@derive(incur.Schema)
+priv struct EchoOptions {
+    /// Uppercase
+    upper: Option<bool> = .None
+    /// Prefix
+    prefix: str = ">"
+    /// Tags
+    tags: Option<Vec<str>> = .None
+    /// Meta
+    meta: Option<EchoMeta> = .None
+    /// Extra
+    extra: Option<incur.Value> = .None
+}
+
+@derive(incur.Schema)
+priv struct LimitOptions {
+    /// Limit
+    limit: f64 = 10.0
+}
+
+priv fn cfg() -> incur.Cli {
+    let cli = incur.Cli.new("cfg", incur.Options {
+        config: .Some(incur.Config { flag: .Some("config"), files: ["config/cfg.json"] }),
+        env: .Some(incur.schema_of<CfgEnv>()),
+        globals: .Some(incur.schema_of<TraceGlobals>()),
+        ..described("Config defaults"),
+    })
+    cli.command("echo", incur.Command {
+        args: .Some(incur.schema_of<TextArgs>()),
+        options: .Some(incur.schema_of<EchoOptions>()),
+        ..cmd("Echo text", { c => {
+            let given = read_text(c.args, "text")
+            let shown = if read(c.options, "upper") is .Bool(true) { std.text.upper(given) } else { given }
+            data(obj([("out", text("${read_text(c.options, "prefix")} $shown"))]))
+        } }),
+    })
+    cli.command("ping", cmd("Ping", { _ => data(text("pong")) }))
+    let project = incur.Cli.new("project", incur.Options { description: .Some("Projects") })
+    project.command("list", incur.Command {
+        options: .Some(incur.schema_of<LimitOptions>()), ..cmd("List projects", { c => data(obj([("limit", read(c.options, "limit"))])) }),
+    })
+    cli.group(project)
+    cli
+}
+
+priv fn plain() -> incur.Cli {
+    let cli = incur.Cli.new("plain", incur.Options {
+        sync: .None,
+        format: .Some(.Json),
+        aliases: ["pl", "plain-cli"],
+        config: .Some(incur.Config {}),
+        banner: .Some(incur.Banner { text: "Welcome to plain" }),
+        ..described("No skills, JSON by default"),
+    })
+    cli.command("hello", cmd("Say hello", { _ => data(obj([("hello", text("world"))])) }))
+    cli.command("ping", incur.Command { run: .Function({ _ => data(text("pong")) }) })
+    cli.command("Hello", cmd("Say hello loudly", { _ => data(obj([("hello", text("WORLD"))])) }))
+    cli.command("v2", cmd("Version two", { _ => data(obj([("v", .Int(2))])) }))
+    cli.command("ピン", cmd("Katakana ping", { _ => data(text("ポン")) }))
+    cli
+}
+
+@derive(incur.Schema)
+priv struct QueryArgs {
+    /// Query
+    query: Option<str> = .None
+}
+
+priv fn rooted() -> incur.Cli {
+    let root = incur.Command { args: .Some(incur.schema_of<QueryArgs>()), run: .Function({ c => data(obj([("query", read(c.args, "query"))])) }) }
+    let cli = incur.Cli.new("rooted", incur.Options {
+        config: .Some(incur.Config { files: ["config/cfg.json"] }), root: .Some(root), ..described("Root with subcommands"),
+    })
+    cli.command("sub", cmd("A subcommand", { _ => data(flag("sub")) }))
+    let nest = incur.Cli.new("nest", incur.Options { description: .Some("Nested commands") })
+    nest.command("leaf", cmd("A nested leaf", { _ => data(flag("leaf")) }))
+    cli.group(nest)
+    cli
+}
+
+@derive(incur.Schema)
+priv struct SkillArgs {
+    /// Skill id
+    id: str
+}
+
+priv fn shadow() -> incur.Cli {
+    let cli = incur.Cli.new("shadow", described("Commands named like built-ins"))
+    let mcp = incur.Cli.new("mcp", incur.Options { description: .Some("Manage servers") })
+    mcp.command("add", cmd("Add a server", { _ => data(flag("added")) }))
+    cli.group(mcp)
+    cli.command("skill", incur.Command { args: .Some(incur.schema_of<SkillArgs>()), ..cmd("Show a skill", { c => data(obj([("id", read(c.args, "id"))])) }) })
+    cli.command("shell", incur.Command { aliases: ["completions"], ..cmd("Show the shell", { _ => data(flag("shell")) }) })
+    cli
+}
+
+priv fn shadowall() -> incur.Cli {
+    let root = incur.Command { run: .Function({ _ => data(flag("root")) }) }
+    let cli = incur.Cli.new("shadowall", incur.Options { sync: .None, root: .Some(root), ..described("Every built-in shadowed") })
+    cli.command("mcp", cmd("User mcp", { _ => data(flag("mcp")) }))
+    cli.command("completions", cmd("User completions", { _ => data(flag("completions")) }))
+    cli
+}
+
+/// Returns options for a CLI without skills and updates.
+priv fn bare_options(version: Option<str> = .None) -> incur.Options { incur.Options { version: version.clone(), update: .None, sync: .None } }
+
+priv fn painted() -> incur.Cli {
+    let cli = incur.Cli.new("painted", bare_options())
+    let card = incur.Type.object([incur.Field.new("amount", incur.Type.string()), incur.Field.new("symbol", incur.Type.string())])
+    cli.command("card", incur.Command {
+        output: .Some(card),
+        render: .Some({ value => .Some("${read_text(value, "amount")} ${read_text(value, "symbol")}") }),
+        ..cmd("Rendered data", { _ => data(obj([("amount", text("2.5")), ("symbol", text("USDC"))])).with_cta(cta(["plain"])) }),
+    })
+    cli.command("plain", incur.Command { render: .Some({ _ => .None }), ..cmd("Render falls back", { _ => data(flag("pong")) }) })
+    // A buffered stream's data is the array of chunks, so `render` never sees it.
+    cli.command("stream", incur.Command {
+        format: .Some(.Json), render: .Some({ _ => .Some("rendered") }), ..cmd("Buffered stream", { _ => stream([n(1), n(2)]) }),
+    })
+    cli
+}
+
+priv fn paintedleaf() -> incur.Cli {
+    let root = incur.Command { render: .Some({ _ => .Some("pong") }), run: .Function({ _ => data(flag("pong")) }) }
+    incur.Cli.new("paintedleaf", incur.Options { root: .Some(root), ..bare_options() })
+}
+
+priv fn dupe() -> incur.Cli {
+    let cli = incur.Cli.new("dupe", incur.Options { description: .Some("Duplicate tool names"), ..bare_options() })
+    cli.command("a_b", cmd("Underscored", { _ => data(.Int(1)) }))
+    let a = incur.Cli.new("a", incur.Options { description: .Some("Group") })
+    a.command("b", incur.Command { run: .Function({ _ => data(.Int(2)) }) })
+    cli.group(a)
+    cli
+}
+
+@derive(incur.Schema)
+priv enum Stage { Staging, Prod }
+
+@derive(incur.Schema)
+priv struct StageArgs {
+    /// Target environment
+    env: Stage
+}
+
+/// What the kit fixtures vary. An empty text leaves its setting out.
+priv struct Kit { command: str = "", cwd: str = "", mcp: incur.Mcp = incur.Mcp {}, package: str = "", version: str = "1.4.0" }
+
+/// Builds a CLI that syncs skills and registers MCP servers.
+priv fn kit_cli(name: str, kit: Kit) -> incur.Cli {
+    let cli = incur.Cli.new(name, incur.Options {
+        version: .Some(kit.version.clone()),
+        package: incur.non_empty(.Some(kit.package.clone())),
+        mcp: .Some(kit.mcp.clone()),
+        sync: .Some(incur.Sync {
+            command: incur.non_empty(.Some(kit.command.clone())),
+            cwd: incur.non_empty(.Some(kit.cwd.clone())),
+            include: ["skills/*", "_root"],
+            body: .Some("Run `kit auth login` to finish setup."),
+            suggestions: ["Show my status", "Deploy the app"],
+        }),
+        ..described("Skill and MCP sync"),
+    })
+    cli.command("status", incur.Command { examples: [incur.Example.new("", "Show status")], ..cmd("Show status", { _ => data(flag("ok")) }) })
+    cli.command("deploy", incur.Command {
+        destructive: true, args: .Some(incur.schema_of<StageArgs>()), ..cmd("Deploy the app", { c => data(obj([("deployed", read(c.args, "env"))])) }),
+    })
+    let auth = incur.Cli.new("auth", incur.Options { description: .Some("Authentication") })
+    auth.command("login", cmd("Log in", { _ => data(flag("ok")) }))
+    auth.command("logout", incur.Command { hint: .Some("Clears tokens."), ..cmd("Log out", { _ => data(flag("ok")) }) })
+    cli.group(auth)
+    cli
+}
+
+/// Builds a CLI with one `status` command that tests updates.
+priv fn update_cli(name: str, move options: incur.Options, description: Option<str> = .None) -> incur.Cli {
+    let cli = incur.Cli.new(name, move options)
+    cli.command("status", incur.Command { description: description.clone(), run: .Function({ _ => data(flag("ok")) }) })
+    cli
+}
+
+/// The custom update steps of the fixtures, which report their context on standard error.
+pub layer Updates: incur.Updater needs { std.sys.Stdio } {
+    fn check(c: incur.UpdateContext) -> Option<str> fails { incur.Error } {
+        match c.name {
+            "upd" => {
+                report("check", c)
+                if c.current == .Some("1.0.0") { .Some("1.2.0") } else { .None }
+            }
+            "updbeta" => .Some("not-a-version"),
+            "updcheck" => fail incur.Error.new("check failed"),
+            _ => .Some("9.0.0"),
+        }
+    }
+    fn install(c: incur.UpdateContext) fails { incur.Error } {
+        match c.name {
+            "upd" => report("install", c),
+            "updbeta" => fail incur.Error.new("installer failed"),
+            _ => {}
+        }
+    }
+}
+
+priv fn report(step: str, c: incur.UpdateContext) needs { std.sys.Stdio } {
+    let out = incur.Object.new()
+    out.put_str_if_some("current", c.current)
+    out.put_str_if_some("latest", c.latest)
+    out.put_str("name", c.name)
+    out.put_str_if_some("package", c.package)
+    std.sys.Stdio.eprintln("$step ${incur.json.stringify(.Object(out))}")
+}

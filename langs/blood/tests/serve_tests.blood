@@ -1,0 +1,288 @@
+/// Contract tests for `incur.serve`, `Cli.configure` and `Context.emit`, whose results the
+/// differential suite does not see.
+namespace incur_tests.serving
+
+/// Process arguments for a test.
+priv layer Arguments(argv: Vec<str>): std.sys.Env {
+    fn var(name: str) -> Option<str> { .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { if i < argv.len() { .Some(argv[i].clone()) } else { .None } }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { if i < argv.len() { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(argv[i]))) } else { .None } }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+@derive(incur.Commands)
+pub struct Count {
+    /// Where to stop.
+    @incur.Commands(arg: true) pub to: u64
+    pub fail: bool = false
+}
+
+@derive(incur.Commands)
+pub struct Pick { @incur.Commands(arg: true) pub nth: Option<u32> }
+
+@derive(incur.Commands)
+pub enum Nested { First, Second }
+
+@derive(incur.Commands)
+pub enum Tools { Count(Count), Pick(Pick), Nested(Nested), Status }
+
+priv struct Served { out: str, exit: u8 }
+
+/// Serves `Tools` with arguments and standard input, and returns what it wrote. `count` ends with
+/// what was written before it finished.
+priv fn serve(argv: Vec<str>, input: str = "") -> Served fails { std.Malformed } {
+    provide {
+        Arguments(argv), std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None,
+    } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let exit = incur.serve<Tools>(incur.Cli.new("tools"), { mut c, command => match command {
+            .Count(count) => {
+                for i in 1..=count.to { c.emit(i) }
+                c.emit(std.sys.Stdio.Capture.stdout_text() ?? "")
+                if count.fail { c.error("STOPPED", "stopped early") } else { incur.Outcome.none() }
+            }
+            .Pick(pick) => c.ok(pick.nth ?? 0),
+            .Nested(.First) => c.ok("first"),
+            .Nested(.Second) => c.ok("second"),
+            .Status => c.ok("fine"),
+        } })
+        Served { out: std.sys.Stdio.Capture.stdout_text()?, exit }
+    }
+}
+
+test "serve reads the process arguments into the declared command" {
+    let served = serve(["status"])?
+    assert served.out == "fine\n" && served.exit == 0
+}
+
+test "emitted chunks are written while the command runs" {
+    // The last chunk repeats what was written before it.
+    assert serve(["count", "2"])?.out == "1\n2\n1\n2\n"
+}
+
+test "formats that need the whole result collect emitted chunks" {
+    assert serve(["count", "2", "--format", "json"])?.out == "[\n  1,\n  2,\n  \"\"\n]\n"
+}
+
+test "a failure after emitted chunks ends the stream" {
+    let served = serve(["count", "1", "--fail"])?
+    assert served.out.starts_with("1\n") && served.out.ends_with("Error (STOPPED): stopped early\n")
+    assert served.exit == 1
+}
+
+test "configure changes a nested command and refuses unknown ones" {
+    let cli = incur.Cli.new("root")
+    let tools = incur.Cli.new("tools")
+    incur.Commands.declare<Tools>(mut tools)
+    cli.group(tools)
+    cli.configure("tools count", { mut command => command.hint = .Some("Counts slowly.") })?
+    let hints = [info.hint.clone() for info in cli.manifest().commands if info.name == .Some("tools count")]
+    assert hints == [.Some("Counts slowly.")]
+    for path in ["", "tools", "tools nope", "tools count more", "nope"] {
+        assert (try cli.configure(path, { mut command => command.hint = .None })).is_err()
+    }
+}
+
+test "an MCP call reads into the command it names" {
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call_write_tool\",\"arguments\":{\"name\":\"nested_first\"}}}\n"
+    let served = serve(["--mcp"], call)?
+    assert served.out.contains("\"text\":\"\\\"first\\\"\"")
+}
+
+test "an optional positional number is read from its argument" {
+    assert serve(["pick", "42"])?.out == "42\n"
+    assert serve(["pick"])?.out == "0\n"
+}
+
+test "a root command keeps its empty route beside a command with the CLI's name" {
+    let cli = incur.Cli.new("app", incur.Options { root: .Some(incur.Command {}) })
+    cli.command("app", incur.Command {})
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+        for case in [(Vec.new<str>(), "root\n"), (["app"].to_vec(), "app\n")] {
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.clone().serve_with(incur.cli.Invocation { argv: case.0.clone() }, { mut c => c.ok(if c.route.is_empty() { "root" } else { c.route.clone() }) })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+/// Fails its first request and then answers with an OpenAPI document.
+priv layer Flaky: incur.Fetch {
+    let sent: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn send(request: incur.http.Request) -> incur.http.Response fails { incur.FetchFailed } {
+        let n = std.sync.Mutex.with<u64, u64>(sent, |mut n: u64| -> u64 { n += 1; n })
+        if n == 1 { fail incur.FetchFailed {} }
+        if request.url.ends_with("/openapi.json") {
+            return incur.http.Response.text("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"get\":{\"operationId\":\"listPets\",\"responses\":{}}}}}")
+        }
+        incur.http.Response.text("[]", 200, .Some("application/json"))
+    }
+}
+
+test "a server loads its OpenAPI document again after a failure" {
+    let server = incur.Server.new(incur.Cli.new("app", incur.Options {
+        fetch: .Some(.Hosted(incur.fetch.Hosted { url: "https://api.example.com" })), openapi: .Some(.Url("https://api.example.com/openapi.json")),
+    }))
+    provide { Flaky, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let request = incur.http.Request { url: "http://localhost/openapi.json" }
+        assert !server.handle(request, { _ => incur.Outcome.none() }).body.contains("listPets")
+        assert server.handle(request, { _ => incur.Outcome.none() }).body.contains("listPets")
+    }
+}
+
+test "a mounted CLI with a root command and subcommands answers to its aliases" {
+    let child = incur.Cli.new("remote", incur.Options { aliases: ["r"], root: .Some(incur.Command {}) })
+    child.command("list", incur.Command {})
+    let cli = incur.Cli.new("app")
+    cli.group(child)
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+        for case in [(["r"].to_vec(), "remote\n"), (["r", "list"].to_vec(), "remote list\n")] {
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.clone().serve_with(incur.cli.Invocation { argv: case.0.clone() }, { mut c => c.ok(c.route.clone()) })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+/// Answers a request with its own body.
+priv fn echo(request: incur.http.Request) -> incur.http.Response { incur.http.Response.text(request.body.clone() ?? "", 200, .Some("application/json")) }
+
+test "an OpenAPI body is checked against its nested compositions" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"post\":{\"operationId\":\"createPet\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"all\":{\"allOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":3}},\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"number\"}},\"additionalProperties\":false}]},\"one\":{\"oneOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]}}}}}},\"responses\":{}}}}}")) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: Vec<(str, u16, str)> = [
+            // Each side allows the keys the other declares.
+            ("{\"all\":{\"a\":\"abc\",\"b\":1}}", 200, "\"data\":{\"all\":{\"a\":\"abc\",\"b\":1}}"),
+            ("{\"all\":{\"a\":\"abc\",\"c\":1}}", 400, "\"message\":\"Unrecognized key: \\\"c\\\""),
+            ("{\"all\":{\"a\":\"ab\",\"b\":\"x\"}}", 400, "\"path\":\"all.b\",\"expected\":\"number\""),
+            ("{\"one\":1.5}", 200, "\"data\":{\"one\":1.5}"),
+            ("{\"one\":1}", 400, "\\\"inclusive\\\": false"),
+        ]
+        for case in cases {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let response = server.handle(incur.http.Request { method: "POST", url: "http://localhost/api/createPet", headers, body: .Some(case.0.clone()) }, { _ => incur.Outcome.none() })
+            assert response.status == case.1 && response.body.contains(case.2)
+        }
+    }
+}
+
+test "an OpenAPI body is checked against additionalProperties" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"post\":{\"operationId\":\"createPet\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"additionalProperties\":false},\"tags\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"number\"}}}}}}},\"responses\":{}}}}}")) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: Vec<(str, u16, str)> = [
+            ("{\"owner\":{\"name\":\"a\"},\"tags\":{\"n\":1}}", 200, "\"data\":{\"owner\":{\"name\":\"a\"},\"tags\":{\"n\":1}}"),
+            ("{\"owner\":{\"x\":1,\"name\":\"a\",\"y\":1}}", 400, "\"message\":\"Unrecognized keys: \\\"x\\\", \\\"y\\\"\""),
+            ("{\"tags\":{\"n\":1,\"k\":\"v\"}}", 400, "\"path\":\"tags.k\",\"expected\":\"number\""),
+        ]
+        for case in cases {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let response = server.handle(incur.http.Request { method: "POST", url: "http://localhost/api/createPet", headers, body: .Some(case.0.clone()) }, { _ => incur.Outcome.none() })
+            assert response.status == case.1 && response.body.contains(case.2)
+        }
+    }
+}
+
+test "a null result stays apart from no result" {
+    let cli = incur.Cli.new("app")
+    cli.command("null", incur.Command {})
+    cli.command("none", incur.Command {})
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for case in [("null", "{\"ok\":true,\"data\":null,\"meta\""), ("none", "{\"ok\":true,\"meta\"")] {
+            let request = incur.http.Request { url: "http://localhost/${case.0}" }
+            assert server.handle(request, { mut c => if c.route == "null" { c.ok(incur.Value.Null) } else { incur.Outcome.none() } }).body.starts_with(case.1)
+        }
+    }
+}
+
+test "coerced numbers read arrays through their string form" {
+    let cli = incur.Cli.new("app")
+    cli.command("n", incur.Command { options: .Some(incur.Type.object([incur.Field { name: "n", ty: incur.Type.number().with_coerce() }])) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for case in [("[]", "\"n\":0"), ("[null]", "\"n\":0"), ("[[null]]", "\"n\":0"), ("[\" 7 \"]", "\"n\":7"), ("[1,2]", "received NaN"), ("[true]", "received NaN")] {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let request = incur.http.Request { method: "POST", url: "http://localhost/n", headers, body: .Some("{\"n\":${case.0}}") }
+            assert server.handle(request, { mut c => c.ok(c.options.clone()) }).body.contains(case.1)
+        }
+    }
+}
+
+test "completion lists the commands and options of an OpenAPI group" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"get\":{\"operationId\":\"listPets\",\"parameters\":[{\"name\":\"limit\",\"in\":\"query\",\"schema\":{\"type\":\"number\"}}],\"responses\":{}}}}}")) })
+    for case in [(["--", "app", "api", "li"].to_vec(), "listPets"), (["--", "app", "api", "listPets", "--li"].to_vec(), "--limit")] {
+        provide {
+            Completing, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None,
+        } {
+            cli.clone().serve_with(incur.cli.Invocation { argv: case.0.clone() }, { _ => incur.Outcome.none() })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+/// The environment of a bash completion request.
+priv layer Completing: std.sys.Env {
+    fn var(name: str) -> Option<str> { if name == "COMPLETE" { .Some("bash") } else { .None } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+/// Options with one optional string.
+priv fn option(name: str, alias: str) -> incur.Type {
+    incur.Type.object([incur.Field { name: name.clone(), ty: incur.Type.string().with_optional(), alias: .Some(alias.clone()) }])
+}
+
+test "command options that collide with global options are refused" {
+    for case in [
+        ("region", "r", "Command 'cloud deploy' alias '-r' for 'region' conflicts with a global alias."),
+        ("rpcUrl", "u", "Command 'cloud deploy' option 'rpcUrl' conflicts with a global option."),
+        ("region", "g", "ok"),
+    ] {
+        let child = incur.Cli.new("cloud")
+        child.command("deploy", incur.Command { options: .Some(option(case.0, case.1)) })
+        let cli = incur.Cli.new("app", incur.Options { globals: .Some(option("rpcUrl", "r")) })
+        cli.group(child)
+        provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+            cli.serve_with(incur.cli.Invocation { argv: ["cloud", "deploy"] }, { mut c => c.ok("ok") })
+            assert std.sys.Stdio.Capture.stdout_text()?.contains(case.2)
+        }
+    }
+}
+
+test "a root command's output policy hides its result from people" {
+    let cli = incur.Cli.new("app", incur.Options { root: .Some(incur.Command { output_policy: .Some(.AgentOnly) }) })
+    for case in [(true, ""), (false, "ok\n")] {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+            cli.clone().serve_with(incur.cli.Invocation { argv: [], tty: case.0 }, { mut c => c.ok("ok") })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+test "string patterns use lookahead, and invalid ones refuse the input" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/p\":{\"post\":{\"operationId\":\"p\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"pattern\":\"(?=.*\\\\d).{3,}\"},\"bad\":{\"type\":\"string\",\"pattern\":\"[\"}}}}}},\"responses\":{}}}}}")) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cases: Vec<(str, u16, str)> = [
+            ("{\"code\":\"ab1\"}", 200, "\"code\":\"ab1\""),
+            ("{\"code\":\"abc\"}", 400, "Invalid string: must match pattern"),
+            ("{\"bad\":\"x\"}", 400, "Invalid regular expression: /[/"),
+        ]
+        for case in cases {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let response = server.handle(incur.http.Request { method: "POST", url: "http://localhost/api/p", headers, body: .Some(case.0.clone()) }, { _ => incur.Outcome.none() })
+            assert response.status == case.1 && response.body.contains(case.2)
+        }
+    }
+}

@@ -1,0 +1,13 @@
+/// Mounts an HTTP API and its MCP server: `blood run examples.api.main -- call PATH ARGS`, with the
+/// origin in `API_URL`.
+namespace examples.api
+
+pub fn main() -> u8 {
+    provide { examples.network.Host } {
+        let origin = std.sys.Env.var("API_URL") ?? "https://registry.npmjs.org"
+        let cli = incur.Cli.new("api", incur.Options { description: .Some("An HTTP API as a CLI") })
+        cli.gateway("call", incur.Gateway { fetch: .Hosted(incur.fetch.Hosted { url: origin.clone() }) })
+        cli.mcp_source("tools", incur.McpSource { url: "$origin/mcp" })
+        cli.serve({ mut _c => incur.Outcome.none() })
+    }
+}

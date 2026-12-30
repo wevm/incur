@@ -1,0 +1,102 @@
+/// Token counts and slices as `tokenx` estimates them with its default options.
+namespace incur.tokens
+
+/// The character class that splits segments.
+@derive(Copy, Eq)
+priv enum Class { Punctuation, Space, Word }
+
+priv fn class_of(c: u32) -> Class {
+    if incur.js.is_whitespace(c) { return .Space }
+    if ".,!?;(){}[]<>:/\\|@#$%^&*+=`~_-".contains(std.text.from_scalar(c)) { .Punctuation } else { .Word }
+}
+
+/// A run of white space, a run of punctuation or a word, with its estimated tokens.
+priv struct Segment { text: str, tokens: u64 }
+
+priv fn segments(text: str) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let last = Class.Space
+    for c in text.chars() {
+        let next = class_of(c)
+        if at > start && next != last {
+            out.push(segment(text[start..at].clone(), last))
+            start = at
+        }
+        last = next
+        at += incur.js.scalar_len(c)
+    }
+    if at > start { out.push(segment(text[start..at].clone(), last)) }
+    out
+}
+
+priv fn segment(move text: str, class: Class) -> Segment {
+    let tokens = count(text, class)
+    Segment { text, tokens }
+}
+
+/// Estimates the tokens of one segment.
+priv fn count(text: str, class: Class) -> u64 {
+    let len = incur.js.utf16_len(text)
+    match class {
+        .Space => 0,
+        .Punctuation => if len <= 3 { 1 } else { (len + 1) / 2 },
+        .Word => {
+            // The characters each token averages, doubled to stay an integer.
+            let ratio: u64 = 12
+            let chars: u64 = 0
+            let cjk = false
+            for c in text.chars() {
+                chars += 1
+                cjk = cjk || is_cjk(c)
+                let lowered = std.text.from_scalar(std.text.lower_char(c))
+                if "äöüßéèêëàâîïôûùüÿçœæáíóúñ".contains(lowered) { ratio = 6 }
+                if ratio == 12 && "ąćęłńóśźżěščřžýůúďťň".contains(lowered) { ratio = 7 }
+            }
+            if cjk { return chars }
+            if len <= 3 || text.skip_bytes(0, { b => incur.js.is_digit(b) }) == text.len() { return 1 }
+            (len * 2 + ratio - 1) / ratio
+        }
+    }
+}
+
+/// Whether `tokenx` counts one token for the character, as it does for CJK text.
+priv fn is_cjk(c: u32) -> bool {
+    c >= 0x1100 && c <= 0x11ff || c >= 0x2e80 && c <= 0x2eff || c >= 0x3000 && c <= 0x303f || c >= 0x30a0 && c <= 0x30ff
+        || c >= 0x3130 && c <= 0x318f || c >= 0x31c0 && c <= 0x31ef || c >= 0x3200 && c <= 0x4dbf || c >= 0x4e00 && c <= 0x9fff
+        || c >= 0xa960 && c <= 0xa97f || c >= 0xac00 && c <= 0xd7ff || c >= 0xff00 && c <= 0xffef
+}
+
+/// Estimates the number of tokens in a text.
+pub fn estimate(text: str) -> u64 {
+    let total: u64 = 0
+    for part in segments(text) { total += part.tokens }
+    total
+}
+
+/// Returns the text between two non-negative token positions, given as JavaScript numbers.
+pub fn slice(text: str, start: f64, end: f64) -> str {
+    if start >= end { return "" }
+    let out = ""
+    let position: f64 = 0.0
+    for part in segments(text) {
+        if position >= end { break }
+        let tokens = part.tokens.to_f64()
+        let from = std.f64.max(start - position, 0.0)
+        let to = std.f64.min(end - position, tokens)
+        if part.tokens == 0 {
+            if position >= start { out.push(part.text) }
+        } else if from < tokens {
+            if from == 0.0 && to == tokens {
+                out.push(part.text)
+            } else {
+                let units = std.utf16.utf8_to_utf16(part.text)
+                let len = units.len().to_f64()
+                out.push(incur.js.slice_utf16(units, (from / tokens * len).floor().to_u64(), (to / tokens * len).ceil().to_u64()))
+            }
+        }
+        position += tokens
+    }
+    out
+}

@@ -168,6 +168,44 @@ jobs:
       - name: Test with coverage
         run: zig build coverage
 
+  blood:
+    name: Blood
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: langs/blood
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+
+      # The differential suite runs the TypeScript reference with Node.js.
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+
+      - name: Install Blood
+        run: |
+          curl -fsSLo /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir "$HOME/blood"
+          tar xzf /tmp/blood.tar.gz -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+
+      - name: Check and lint
+        run: blood check && blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Test README
+        run: node scripts/readme.ts
+
+      - name: Compare with the TypeScript reference
+        run: |
+          blood build incur_tests.differential.main -o /tmp/blood-cases
+          cd ../..
+          node --import tsx langs/_differential/compare.ts /tmp/blood-cases
+
   # Bun compiles ahead of time only for the platform it runs on, so each runner builds and runs
   # its own target. Test Runtime covers Linux x64.
   binaries:
