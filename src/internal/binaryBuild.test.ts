@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -551,6 +553,17 @@ describe('build', () => {
 
   test('detects the target of this computer', () => {
     expect(hostTarget()).toBe(nativeTarget())
+  })
+
+  test('detects the target of a computer that also has the musl loader', () => {
+    const readdir = vi.spyOn(fs, 'readdirSync').mockReturnValue(['ld-musl-x86_64.so.1'] as never)
+    syncBuiltinESMExports()
+    try {
+      expect(hostTarget()).toBe(nativeTarget())
+    } finally {
+      readdir.mockRestore()
+      syncBuiltinESMExports()
+    }
   })
 
   test('reports missing Bun and target-specific compilation failures', async () => {
