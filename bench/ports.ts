@@ -74,6 +74,9 @@ for (const [name, scenario] of Object.entries(scenarios)) {
     const text = fs.readFileSync(path.join(out, 'stdout'), 'utf8')
     expected ??= text
     if (text !== expected || !text) throw new Error(`${port} prints something else for ${name}`)
+    // Matching errors would pass the comparison, so check that every call ran the command.
+    if (scenario.stdin && text.split('"structuredContent":{"added":1').length !== calls + 1)
+      throw new Error(`${port} fails tool calls`)
   }
   for (let i = 0; i < scenario.runs; i++)
     for (const port of shuffle(Object.keys(ports)))
@@ -236,7 +239,9 @@ function session(count: number) {
     { jsonrpc: '2.0', method: 'notifications/initialized' },
   ]
   for (let id = 1; id <= count; id++) {
-    const params = { arguments: { package: 'express', saveDev: true }, name: 'install' }
+    // Clients reach commands through this tool unless a CLI lists its tools directly.
+    const args = { arguments: { package: 'express', saveDev: true }, name: 'install' }
+    const params = { arguments: args, name: 'call_write_tool' }
     messages.push({ id, jsonrpc: '2.0', method: 'tools/call', params })
   }
   return messages.map((message) => `${JSON.stringify(message)}\n`).join('')
