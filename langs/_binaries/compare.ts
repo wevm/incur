@@ -304,16 +304,16 @@ function loads(program: Buffer, library: 'glibc' | 'musl') {
 
 /**
  * Returns whether each thread of a macOS program gets aligned variables. A thread's copy starts at the
- * first section, so the second must lie a multiple of its 16-byte alignment later. An Intel Mac
- * crashes on others, and only for some programs, since the linker's gap changes with their size.
+ * first section, so the second must lie a multiple of its alignment later. An Intel Mac crashes on
+ * others, and only for some programs, since the linker's gap changes with their size.
  */
 function alignsThreadData(program: Buffer) {
-  const addresses = ['__thread_data', '__thread_bss'].map((name) => {
-    const header = program.indexOf(`${name.padEnd(16, '\0')}__DATA`)
-    return header === -1 ? undefined : program.readBigUInt64LE(header + 32)
-  })
-  const [data, zeros] = addresses
-  return data === undefined || zeros === undefined || (zeros - data) % 16n === 0n
+  const [data, zeros] = ['__thread_data', '__thread_bss'].map((name) =>
+    program.indexOf(`${name.padEnd(16, '\0')}__DATA`),
+  )
+  if (data === -1 || zeros === -1) return true
+  const gap = program.readBigUInt64LE(zeros! + 32) - program.readBigUInt64LE(data! + 32)
+  return gap % (1n << BigInt(program.readUInt32LE(zeros! + 52))) === 0n
 }
 
 function sha256(file: string) {
