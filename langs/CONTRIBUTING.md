@@ -134,7 +134,7 @@ node tools/unicode_tables.mjs > src/unicode.zig && zig fmt src/unicode.zig   # r
 
 ## Blood
 
-Requires Blood 0.0.26, pinned in `workspace.blood`, Clang, and `musl-dev`.
+Requires Blood 0.0.28, pinned in `workspace.blood`, Clang, and `musl-dev`.
 
 ```sh
 cd langs/blood

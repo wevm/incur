@@ -4,5 +4,6 @@ Package {
     deps: [
         Dep { name: "incur", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Blood }
+        Dep { name: "tls", caps: [.Fs], source: .Blood }
     ]
 }
