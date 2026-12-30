@@ -310,8 +310,13 @@ def _schedule_refresh(path: str, now: int, latest: str | None) -> None:
     entry = sys.argv[0] if sys.argv else ""
     if not entry:
         return
-    frozen = getattr(sys, "frozen", False)
-    command = [sys.executable, CHECK_FLAG] if frozen else [sys.executable, entry, CHECK_FLAG]
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, CHECK_FLAG]
+    elif entry == os.environ.get("SCIE"):
+        # A program from `incur build` starts itself. Its interpreter is a file in a cache.
+        command = [entry, CHECK_FLAG]
+    else:
+        command = [sys.executable, entry, CHECK_FLAG]
     cache: dict[str, Json] = {"checkedAt": now}
     if latest:
         cache["latest"] = latest

@@ -83,19 +83,20 @@ pnpm exec incur build ./src/bin.ts --installer --prebuilt ./programs
 | Language | Entry                                         | Compiler |
 | -------- | --------------------------------------------- | -------- |
 | Blood    | The main function of the CLI, like `app.main` | `blood`  |
+| Python   | The directory of `pyproject.toml`             | `uv`     |
 | Rust     | The directory of `Cargo.toml`                 | `cargo`  |
 | Zig      | The directory of `build.zig`                  | `zig`    |
 
 ```sh
 incur build app.main --version 1.2.3   # Blood
-incur build .                          # Rust, Zig
+incur build .                          # Python, Rust, Zig
 ```
 
 A directory with a TypeScript CLI is always built as TypeScript.
 
 The default output directory is `dist/binaries` in the project. These languages
-do not have Windows executables yet. Each Linux executable is static, so the
-same program is the glibc and the musl asset.
+do not have Windows executables yet. Linux executables are static, except those of
+Python, so the same program is the glibc and the musl asset.
 
 These compilers cannot embed a version. The program must already report the
 version that you pass with `--version`. Incur runs the program of the build
@@ -124,6 +125,32 @@ Ubuntu computer.
 Blood builds for CPUs with AVX2 by default. Incur sets `BLOOD_CPU=generic`, because
 the asset names promise baseline CPUs. Set `BLOOD_CPU` to override it. macOS
 executables need macOS 15 or later.
+
+### Python
+
+Each executable contains a Python interpreter, the CLI, and its dependencies.
+Incur installs the dependencies with `uv`, and packages them with
+[pex](https://docs.pex-tool.org/scie.html) and an interpreter from
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone). It downloads
+pinned versions of both, so the build computer needs only `uv` 0.12 or later.
+
+The project must have a program in `[project.scripts]`. Select one with `--name` if
+there are several. Incur uses the versions in `uv.lock` if the project has one, and
+the Python version in `.python-version`, or Python 3.13.
+
+Python builds every target on any computer. For each target, `uv` selects the wheels
+for that platform. The build fails if a dependency with native code has no wheel
+for a target. Omit that target, or use a version that has one.
+
+Python executables differ from those of a compiled language:
+
+- An executable is about 30 to 40 MB.
+- The first start takes a few seconds, because it unpacks about 130 MB to a cache in
+  the home directory. Later starts use the cache. Each new version of the CLI adds its
+  own files, and shares the interpreter.
+- An executable does not start if it cannot write to the cache. Set `SCIE_BASE` and
+  `PEX_ROOT` to select other directories.
+- The glibc executables can need glibc 2.28 if a dependency has native code.
 
 ### Rust
 
@@ -486,7 +513,8 @@ jobs:
 ```
 
 `entry` defaults to the root directory of the project, and `version_file` to
-`Cargo.toml` for Rust and `build.zig.zon` for Zig. A Blood CLI needs both inputs.
+the manifest of the language: `pyproject.toml`, `Cargo.toml`, or `build.zig.zon`. A
+Blood CLI needs both inputs.
 
 Each run reads the version from `version_file`. If the version has no release, the
 workflow builds the CLI and creates the release and its tag. Otherwise, it does
@@ -520,7 +548,8 @@ These inputs are optional:
   `<package>@`.
 - `timestamp`: set it to `true` to append the UTC time of the push to the version.
   Every push is then a release, such as `1.2.3-20261230055553`. The build writes
-  this version to `version_file`.
+  this version to `version_file`. Python package metadata changes such a version, so
+  a Python CLI must read it from a constant in `version_file`.
 
 To release only after another workflow passes, use `workflow_run`. The release
 workflow skips runs that failed or that did not start from a push to the

@@ -9,7 +9,7 @@ on:
         type: string
         default: '.'
       language:
-        description: 'Language of the CLI: blood, rust, or zig'
+        description: 'Language of the CLI: blood, python, rust, or zig'
         type: string
         required: true
       name:

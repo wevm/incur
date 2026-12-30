@@ -1011,6 +1011,117 @@ describe('Rust', () => {
   })
 })
 
+describe('Python', () => {
+  let calls: string[][]
+  let metadata: Record<string, unknown>
+  const execute: build.Execute = async (command, args) => {
+    if (command !== 'uv') return '1.2.3\n'
+    if (args[0] === 'run') return JSON.stringify(metadata)
+    if (args[0] === '--version') return
+    calls.push(args)
+    const option = (name: string) => args[args.indexOf(name) + 1]!
+    // pex adds the platform to the name.
+    if (args.includes('pex'))
+      await writeFile(
+        `${option('--output-file')}-${option('--scie-platform')}`,
+        `${option('--scie-platform')} ${option('--entry-point')} ${option('--scie-python-version')}`,
+      )
+  }
+
+  beforeEach(async () => {
+    calls = []
+    metadata = {
+      scripts: { frog: 'frog.cli:main' },
+      urls: { Homepage: 'https://frog.dev', Repository: 'https://github.com/wevm/frog' },
+      version: '1.2.3',
+    }
+    await rm(entry)
+    await writeFile(join(directory, 'pyproject.toml'), '[project]\n')
+  })
+
+  test('builds every target on any computer with its own wheels', async () => {
+    const result = await build({
+      cwd: directory,
+      entry: '.',
+      execute,
+      host: 'linux-x64-musl-baseline',
+      installer: true,
+    })
+    expect(result).toMatchObject({ name: 'frog', version: '1.2.3' })
+    await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
+      "repository='wevm/frog'",
+    )
+    const contents = await Promise.all(
+      result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
+    )
+    expect(contents).toEqual(
+      [
+        'macos-aarch64',
+        'macos-x86_64',
+        'linux-aarch64',
+        'linux-x86_64',
+        'musl-linux-aarch64',
+        'musl-linux-x86_64',
+      ].map((platform) => `${platform} frog.cli:main 3.13`),
+    )
+    const installs = calls.filter((args) => args[0] === 'pip')
+    expect(installs.map((args) => args[args.indexOf('--python-platform') + 1])).toEqual([
+      'aarch64-apple-darwin',
+      'x86_64-apple-darwin',
+      'aarch64-manylinux_2_28',
+      'x86_64-manylinux_2_28',
+      'aarch64-unknown-linux-musl',
+      'x86_64-unknown-linux-musl',
+    ])
+    expect(calls.some((args) => args[0] === 'export')).toBe(false)
+  })
+
+  test('uses the lockfile and the Python version of the project', async () => {
+    await writeFile(join(directory, 'uv.lock'), '')
+    await mkdir(join(directory, 'cli'))
+    await writeFile(join(directory, 'cli', 'pyproject.toml'), '[project]\n')
+    await writeFile(join(directory, 'cli', '.python-version'), '3.12.4\n')
+    const result = await build({
+      cwd: join(directory, 'cli'),
+      entry: 'pyproject.toml',
+      execute,
+      host: undefined,
+      targets: ['linux-arm64-musl'],
+    })
+    await expect(readFile(result.artifacts[0]!.executable, 'utf8')).resolves.toBe(
+      'musl-linux-aarch64 frog.cli:main 3.12',
+    )
+    const requirements = calls[0]![calls[0]!.indexOf('--output-file') + 1]!
+    expect(calls[0]!.slice(0, 2)).toEqual(['export', '--frozen'])
+    expect(calls[1]).toEqual(expect.arrayContaining(['--requirements', requirements]))
+  })
+
+  test('selects one of several programs', async () => {
+    const options = {
+      cwd: directory,
+      entry: '.',
+      execute,
+      host: undefined,
+      targets: ['darwin-arm64'],
+    }
+    metadata.scripts = { frog: 'frog:main', toad: 'toad:main' }
+    await expect(build({ ...options, name: 'toad' })).resolves.toMatchObject({ name: 'toad' })
+    await expect(build(options)).rejects.toThrow(
+      'Python project has multiple programs. Select one with --name: frog, toad',
+    )
+    metadata = {}
+    await expect(build(options)).rejects.toThrow(
+      'Python project has no program in [project.scripts]',
+    )
+    metadata = { scripts: { frog: 'frog:main' } }
+    await expect(build(options)).rejects.toThrow(
+      'Could not resolve a CLI version. Add pyproject.toml `version` or pass --version.',
+    )
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(build({ ...options, execute: missing })).rejects.toThrow('uv is required')
+  })
+})
+
 function nativeTarget(): Target | undefined {
   if (process.platform === 'darwin') return process.arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64'
   if (process.platform === 'win32')

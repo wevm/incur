@@ -58,6 +58,7 @@ const fixtures: Record<string, Fixture> = {
       return directory
     },
   },
+  python: { entry: '.', missing: './missing' },
   rust: { entry: '.', missing: './missing' },
   // Bun links the C++ runtime dynamically.
   typescript: {

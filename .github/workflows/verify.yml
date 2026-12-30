@@ -245,7 +245,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [typescript, blood, rust, zig]
+        language: [typescript, blood, python, rust, zig]
         os: [ubuntu-24.04, macos-15]
     steps:
       - name: Clone repository
@@ -268,6 +268,10 @@ jobs:
       - name: Set up static Linux builds
         if: matrix.language == 'blood' && runner.os == 'Linux'
         run: bash release/scripts/setup-blood-linux.sh
+
+      - name: Install uv
+        if: matrix.language == 'python'
+        run: curl -LsSf https://astral.sh/uv/0.12.9/install.sh | sh
 
       - name: Set up Rust
         if: matrix.language == 'rust'
