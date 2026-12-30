@@ -261,9 +261,7 @@ jobs:
 
       - name: Set up Blood
         if: matrix.language == 'blood'
-        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
-        with:
-          working-directory: langs/blood
+        run: bash release/scripts/setup-blood.sh langs/blood
 
       - name: Set up static Linux builds
         if: matrix.language == 'blood' && runner.os == 'Linux'

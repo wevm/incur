@@ -26,12 +26,10 @@ runs:
       shell: bash
       run: pnpm --dir incur install --frozen-lockfile --ignore-scripts
 
-    # Installs the version that workspace.blood or package.blood names.
     - name: Set up Blood
       if: inputs.language == 'blood'
-      uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
-      with:
-        working-directory: source
+      shell: bash
+      run: bash incur/release/scripts/setup-blood.sh source
 
     - name: Set up static Linux builds
       if: inputs.language == 'blood' && runner.os == 'Linux'
