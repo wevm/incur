@@ -43,8 +43,7 @@ pub fn run(call: Call, mut c: incur.Context) -> incur.Outcome needs { std.sys.Ra
     let client = Client { source: call.source.clone(), session: call.session.clone(), initialized: true }
     let result = try { client.request("tools/call", .Some(params))? } catch { e => return .Failure(e) }
     if is_error(result) { return c.error("MCP_TOOL_ERROR", result_text(result)) }
-    let value = incur.json.normalize(result_value(result))
-    .Data { value: if value.is_null() { .None } else { .Some(value) }, cta: .None }
+    .Data { value: .Some(incur.json.normalize(result_value(result))), cta: .None }
 }
 
 /// Connects to a remote server and registers its tools as commands on `group`.
