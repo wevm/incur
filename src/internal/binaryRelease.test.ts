@@ -75,6 +75,20 @@ describe.skipIf(process.platform === 'win32')('prepare-release.sh', () => {
     await expect(calls()).resolves.toContainEqual(['api', 'repos/wevm/demo/releases/tags/v1.2.3'])
   })
 
+  test('uses an explicit release for another language', async () => {
+    await writeFile(join(state, 'tag-commit'), commit)
+    await writeRelease({ draft: false, tag: 'cli@1.2.3' })
+    await writeFile(join(repository, 'Cargo.toml'), 'version = "1.2.3"\n')
+
+    const env = { LANGUAGE: 'rust', REQUESTED_RELEASE_TAG: 'cli@1.2.3', VERSION_FILE: 'Cargo.toml' }
+    await run({ ...env, TAG_PREFIX: 'cli@' })
+
+    await expect(outputs()).resolves.toMatchObject({ release_tag: 'cli@1.2.3', version: '1.2.3' })
+    await expect(run({ ...env, TAG_PREFIX: 'v' })).rejects.toMatchObject({
+      stderr: 'Release tag cli@1.2.3 does not identify v 1.2.3.\n',
+    })
+  })
+
   test('resolves an existing tag instead of requiring the source commit', async () => {
     const taggedCommit = commit
     await writeFile(join(state, 'tag-commit'), taggedCommit)

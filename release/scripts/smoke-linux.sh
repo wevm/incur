@@ -61,11 +61,13 @@ smoke_alpine() {
   command="/smoke/$(basename "$binary")"
   docker run --rm \
     --env EXPECTED_VERSION \
+    --env "LANGUAGE=${LANGUAGE:-typescript}" \
     --env "SMOKE_COMMAND=${SMOKE_COMMAND:-}" \
     --volume "$temporary:/smoke:ro" \
     alpine:3.22 \
     sh -eu -c '
-      apk add --no-cache libstdc++ libgcc > /dev/null
+      # Only Bun links the C++ runtime dynamically.
+      if [ "$LANGUAGE" = typescript ]; then apk add --no-cache libstdc++ libgcc > /dev/null; fi
       command="$1"
       "$command" --help > /dev/null
       actual_version="$("$command" --version)"

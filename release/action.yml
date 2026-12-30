@@ -1,5 +1,5 @@
 name: 'Incur binary release'
-description: 'Build and append unsigned standalone binaries to a GitHub release'
+description: 'Build unsigned standalone binaries of a CLI and release them on GitHub'
 
 inputs:
   bun_version:
@@ -7,9 +7,13 @@ inputs:
     required: false
     default: '1.5.0'
   entry:
-    description: 'TypeScript entrypoint in the caller repository'
+    description: 'What `incur build` compiles. Defaults to ./src/bin.ts (TypeScript), app.main (Blood), or the root directory'
     required: false
-    default: './src/bin.ts'
+    default: ''
+  language:
+    description: 'Language override (typescript, blood, python, rust, or zig)'
+    required: false
+    default: ''
   name:
     description: 'Binary and release asset name override'
     required: false
@@ -22,18 +26,34 @@ inputs:
     description: 'pnpm fallback version when packageManager does not declare one'
     required: false
     default: '10.30.2'
+  publish:
+    description: 'Change the release. Set it to false to only build and test'
+    required: false
+    default: 'true'
   release_tag:
-    description: 'Existing release tag override; defaults to the latest published release'
+    description: 'Existing release that receives the binaries. Defaults to the latest one for TypeScript, and to a new release for other languages'
     required: false
     default: ''
   smoke_command:
     description: 'Optional single command passed to each smoke-tested binary'
     required: false
     default: ''
+  tag_prefix:
+    description: 'What precedes the version in the tag of a new release: v or <package>@'
+    required: false
+    default: 'v'
+  timestamp:
+    description: 'Append the UTC time of the push to the version of a new release, so that every push is a release'
+    required: false
+    default: 'false'
+  version_file:
+    description: 'File that declares the version. Defaults to the manifest of the language, or src/version.blood. Not for TypeScript'
+    required: false
+    default: ''
 
 outputs:
   release_tag:
-    description: 'Stable release tag receiving the binary assets'
+    description: 'Release tag receiving the binary assets, or nothing when the version is already released'
     value: ${{ steps.release.outputs.release_tag }}
 
 runs:
@@ -51,16 +71,48 @@ runs:
       with:
         node-version: '24'
 
+    - name: Detect language
+      id: project
+      env:
+        ENTRY: ${{ inputs.entry }}
+        REQUESTED_LANGUAGE: ${{ inputs.language }}
+        VERSION_FILE: ${{ inputs.version_file }}
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/detect.sh"
+
+    # The branch can be ahead of the commit that the other workflow checked.
+    - name: Check out checked commit
+      if: >-
+        ${{ steps.project.outputs.language != 'typescript' && !inputs.release_tag &&
+        github.event_name == 'workflow_run' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        clean: true
+        persist-credentials: false
+        ref: ${{ github.event.workflow_run.head_sha }}
+
     - name: Prepare release
       id: release
       env:
+        EVENT_NAME: ${{ github.event_name }}
         GH_TOKEN: ${{ github.token }}
+        LANGUAGE: ${{ steps.project.outputs.language }}
+        PUBLISH: ${{ inputs.publish }}
+        PUSHED_AT: ${{ github.event.workflow_run.created_at || (github.event_name == 'push' && github.event.repository.pushed_at) || '' }}
         REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
+        RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        RUN_EVENT: ${{ github.event.workflow_run.event }}
+        RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
         SOURCE_REF: ${{ github.ref }}
+        TAG_PREFIX: ${{ inputs.tag_prefix }}
+        TIMESTAMP: ${{ inputs.timestamp }}
+        VERSION_FILE: ${{ steps.project.outputs.version_file }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/prepare-release.sh"
 
+    # Nothing is left to do when the version is already released.
     - name: Check out validated release commit
+      if: steps.release.outputs.commit
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         clean: true
@@ -68,19 +120,23 @@ runs:
         ref: ${{ steps.release.outputs.commit }}
 
     - name: Validate checked-out source
+      if: steps.release.outputs.commit
       env:
         EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
         EXPECTED_RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
         EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        LANGUAGE: ${{ steps.project.outputs.language }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/validate-source.sh"
 
     - name: Set up Bun compiler
+      if: steps.project.outputs.language == 'typescript'
       uses: wevm/actions/vendor/oven-sh/setup-bun/v2.2.0@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac
       with:
         bun-version: ${{ inputs.bun_version }}
 
     - name: Resolve package manager
+      if: steps.project.outputs.language == 'typescript'
       id: package-manager
       env:
         REQUESTED_PACKAGE_MANAGER: ${{ inputs.package_manager }}
@@ -102,46 +158,82 @@ runs:
         version: ${{ inputs.pnpm_version }}
 
     - name: Install dependencies
+      if: steps.project.outputs.language == 'typescript'
       env:
         PACKAGE_MANAGER: ${{ steps.package-manager.outputs.name }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/install-dependencies.sh"
 
+    - name: Install Incur
+      if: steps.release.outputs.commit && steps.project.outputs.language != 'typescript'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-incur.sh"
+
+    - name: Set up compiler
+      if: steps.release.outputs.commit && steps.project.outputs.language != 'typescript'
+      env:
+        LANGUAGE: ${{ steps.project.outputs.language }}
+        PROJECT: ${{ steps.project.outputs.directory }}
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/setup-compiler.sh" "$LANGUAGE" "$PROJECT"
+
     - name: Build all targets
       id: build
+      if: steps.release.outputs.commit
       env:
-        BINARY_ENTRY: ${{ inputs.entry }}
+        BINARY_ENTRY: ${{ steps.project.outputs.entry }}
         BINARY_NAME: ${{ inputs.name }}
         BINARY_OUTPUT: 'dist/binaries'
         PACKAGE_MANAGER: ${{ steps.package-manager.outputs.name }}
         RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+        # The Python build asks GitHub for its interpreter. Runners share the limit without a token.
+        SCIENCE_AUTH_API_GITHUB_COM_BEARER: ${{ steps.project.outputs.language == 'python' && github.token || '' }}
         VERSION: ${{ steps.release.outputs.version }}
+        VERSION_FILE: ${{ steps.project.outputs.version_file }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/build.sh"
 
     - name: Verify release assets
+      if: steps.release.outputs.commit
       env:
         BINARY_NAME: ${{ steps.build.outputs.name }}
         BINARY_OUTPUT: 'dist/binaries'
+        LANGUAGE: ${{ steps.project.outputs.language }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/verify-assets.sh"
 
     - name: Smoke-test Linux binaries
+      if: steps.release.outputs.commit
       env:
         BINARY_NAME: ${{ steps.build.outputs.name }}
         BINARY_OUTPUT: 'dist/binaries'
         EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        LANGUAGE: ${{ steps.project.outputs.language }}
         SMOKE_COMMAND: ${{ inputs.smoke_command }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/smoke-linux.sh"
 
     - name: Upload release assets
+      if: inputs.publish == 'true' && steps.release.outputs.release_id
       env:
         BINARY_NAME: ${{ steps.build.outputs.name }}
         BINARY_OUTPUT: 'dist/binaries'
         EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
         EXPECTED_RELEASE_ID: ${{ steps.release.outputs.release_id }}
         GH_TOKEN: ${{ github.token }}
+        LANGUAGE: ${{ steps.project.outputs.language }}
         RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/upload.sh"
+
+    - name: Create release
+      if: inputs.publish == 'true' && steps.release.outputs.commit && !steps.release.outputs.release_id
+      env:
+        BINARY_NAME: ${{ steps.build.outputs.name }}
+        BINARY_OUTPUT: 'dist/binaries'
+        EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+        VERSION: ${{ steps.release.outputs.version }}
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/create-release.sh"

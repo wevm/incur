@@ -341,6 +341,37 @@ zig build npm -- --llms
 - Command options that reuse a global option's name are not rejected at registration; the global wins.
 - A config file that cannot be read for a reason other than not existing reports the Zig error name.
 
+## Release builds
+
+[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#zig) compiles the CLI for macOS and Linux and writes the compressed release assets, their checksums, and an installer.
+
+```sh
+npx incur build . --installer --repository owner/my-cli
+```
+
+Copy this workflow to `.github/workflows/binary-release.yml` to build, test, and release the CLI:
+
+```yaml
+name: Binary Release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: binary-release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - id: release
+        uses: wevm/incur/release@v1
+```
+
+It creates a GitHub release for the version in `build.zig.zon`, and does nothing when that release exists. The [guide](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-action) lists every input.
+
 ## License
 
 [MIT](https://github.com/wevm/incur/blob/main/LICENSE)

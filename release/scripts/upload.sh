@@ -42,19 +42,10 @@ if [[ "$(git rev-parse HEAD)" != "$EXPECTED_COMMIT" ]]; then
   fail 'The checked-out commit changed after validation.'
 fi
 
-assets=(
-  "$BINARY_OUTPUT/${BINARY_NAME}-darwin-arm64.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-darwin-x64.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-linux-arm64-glibc.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-linux-arm64-musl.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-linux-x64-glibc-baseline.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-linux-x64-musl-baseline.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-windows-arm64.exe.gz"
-  "$BINARY_OUTPUT/${BINARY_NAME}-windows-x64-baseline.exe.gz"
-  "$BINARY_OUTPUT/SHA256SUMS"
-  "$BINARY_OUTPUT/install.ps1"
-  "$BINARY_OUTPUT/install.sh"
-)
+# verify-assets.sh has checked that these are all the files of the release.
+assets=("$BINARY_OUTPUT/$BINARY_NAME"-*.gz "$BINARY_OUTPUT/SHA256SUMS")
+if [[ "${LANGUAGE:-typescript}" == 'typescript' ]]; then assets+=("$BINARY_OUTPUT/install.ps1"); fi
+assets+=("$BINARY_OUTPUT/install.sh")
 
 for file in "${assets[@]}"; do
   if [[ ! -f "$file" || ! -s "$file" || -L "$file" ]]; then

@@ -1,0 +1,16 @@
+[project]
+name = "frog"
+version = "1.2.3"
+description = "The Python CLI of the binary conformance test."
+requires-python = ">=3.11"
+dependencies = ["incur-cli"]
+
+[project.scripts]
+frog = "frog:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+incur-cli = { path = "../../python" }

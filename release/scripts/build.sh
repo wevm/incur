@@ -5,14 +5,22 @@ set -euo pipefail
 : "${BINARY_OUTPUT:?}"
 : "${GITHUB_OUTPUT:?}"
 : "${GITHUB_REPOSITORY:?}"
-: "${PACKAGE_MANAGER:?}"
 : "${RELEASE_TAG:?}"
 : "${VERSION:?}"
 
-case "$PACKAGE_MANAGER" in
+scripts="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$scripts/../.." && pwd)"
+
+case "${PACKAGE_MANAGER:-}" in
   pnpm) incur=(pnpm exec incur) ;;
   npm) incur=(npm exec --no -- incur) ;;
   bun) incur=(bunx --no-install incur) ;;
+  '')
+    # Other languages use the incur version of this action. Their compilers cannot embed a version,
+    # so the source has to declare the released one.
+    bash "$scripts/version.sh" "${VERSION_FILE:?}" "$VERSION"
+    incur=("$root/node_modules/.bin/tsx" "$root/src/cli/index.ts")
+    ;;
   *)
     printf 'Unsupported package manager: %s.\n' "$PACKAGE_MANAGER" >&2
     exit 1

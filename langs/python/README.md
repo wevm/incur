@@ -408,11 +408,42 @@ $ my-cli users --token-count
 # → 14
 ```
 
+## Release builds
+
+[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#python) makes a standalone program for macOS and Linux, with a Python interpreter inside, and writes the compressed release assets, their checksums, and an installer. It needs [uv](https://docs.astral.sh/uv/) and a program in `[project.scripts]`.
+
+```sh
+npx incur build . --installer --repository owner/my-cli
+```
+
+Copy this workflow to `.github/workflows/binary-release.yml` to build, test, and release the CLI:
+
+```yaml
+name: Binary Release
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: binary-release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - id: release
+        uses: wevm/incur/release@v1
+```
+
+It creates a GitHub release for the version in `pyproject.toml`, and does nothing when that release exists. The [guide](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-action) lists every input.
+
 ## Differences from TypeScript
 
 - Integers in data keep their exact value in every format, where JavaScript rounds beyond 2^53.
 - JSON Schema string formats other than `date-time` (such as `email` or `uuid`) are not validated.
-- Standalone binaries and file-based commands are not ported.
+- File-based commands are not ported.
 
 ## License
 

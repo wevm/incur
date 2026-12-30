@@ -1,0 +1,4 @@
+Package {
+    name: "frog"
+    deps: [Dep { name: "incur", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }]
+}

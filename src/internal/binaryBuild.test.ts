@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -328,7 +328,7 @@ describe('build', () => {
     await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
       'base_url="https://github.com/$repository/releases/download/$tag"',
     )
-    await expect(readFile(result.installers!.powershell, 'utf8')).resolves.toContain(
+    await expect(readFile(result.installers!.powershell!, 'utf8')).resolves.toContain(
       '$baseUrl = "https://github.com/$repository/releases/download/$tag"',
     )
     await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
@@ -657,6 +657,491 @@ export default cli
     },
     60_000,
   )
+})
+
+describe('Blood', () => {
+  const host = 'linux-x64-glibc-baseline'
+  let calls: { args: string[]; cwd: string; env?: Record<string, string> | undefined }[]
+  let reported: string
+  let script: string
+
+  const execute: build.Execute = async (command, args, { cwd, env }) => {
+    if (command === 'zig') {
+      if (args[0] === 'cc') await writeFile(args.at(-1)!, 'object')
+      return
+    }
+    if (command !== 'blood') return `${reported}\n`
+    if (env?.BLOOD_CC) script = await readFile(env.BLOOD_CC, 'utf8')
+    calls.push({ args, cwd, env })
+    if (args[0] === 'show' && args[1] === 'app.missing')
+      throw new Error('error: not found: definition `app.missing`')
+    const file = args[args.indexOf('-o') + 1]!
+    if (args[0] === 'build') await writeFile(file, args[args.indexOf('--target') + 1]!)
+    return
+  }
+
+  beforeEach(async () => {
+    calls = []
+    reported = '1.2.3-20261230055553'
+    await writeFile(join(directory, 'workspace.blood'), 'Workspace { members: ["src"] }\n')
+    await mkdir(join(directory, 'src'))
+    await writeFile(join(directory, 'src', 'package.blood'), 'Package { name: "app" }\n')
+    await writeFile(join(directory, 'package.lock'), 'Lock {}\n')
+  })
+
+  test('builds every target with Zig on Linux', async () => {
+    const result = await build({
+      cwd: join(directory, 'src'),
+      entry: 'app.main',
+      execute,
+      host,
+      installer: true,
+      repository: 'wevm/app',
+      tag: 'cli@1.2.3-20261230055553',
+      version: '1.2.3-20261230055553',
+    })
+
+    expect(result).toMatchObject({
+      entry: 'app.main',
+      name: 'app',
+      output: join(directory, 'dist', 'binaries'),
+    })
+    expect(result.installers).toEqual({ shell: join(result.output, 'install.sh') })
+    expect(result.artifacts.map(({ asset }) => basename(asset))).toEqual([
+      'app-darwin-arm64.gz',
+      'app-darwin-x64.gz',
+      'app-linux-arm64-glibc.gz',
+      'app-linux-x64-glibc-baseline.gz',
+      'app-linux-arm64-musl.gz',
+      'app-linux-x64-musl-baseline.gz',
+    ])
+    const contents = await Promise.all(
+      result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
+    )
+    expect(contents).toEqual([
+      'macos-arm64',
+      'macos-x64',
+      'aarch64-unknown-linux-musl',
+      'x86_64-unknown-linux-musl',
+      'aarch64-unknown-linux-musl',
+      'x86_64-unknown-linux-musl',
+    ])
+    expect(calls.map(({ args }) => args.slice(0, 2).join(' ')).slice(0, 4)).toEqual([
+      '--version',
+      'pkg fetch',
+      'show app.main',
+      'build app.main',
+    ])
+    expect(calls.at(-1)).toMatchObject({ cwd: directory, env: { BLOOD_CPU: 'generic' } })
+    const builds = calls.filter(({ args }) => args[0] === 'build')
+    // Zig links macOS programs without link-time optimization.
+    expect(builds.map(({ args }) => args[args.indexOf('--lto') + 1])).toEqual([
+      'off',
+      'off',
+      'thin',
+      'thin',
+      'thin',
+      'thin',
+    ])
+    expect(builds.every(({ env }) => env?.BLOOD_CC && env.BLOOD_MUSL_SYSROOT)).toBe(true)
+  })
+
+  test('builds macOS programs with the compiler of a Mac', async () => {
+    await build({
+      cwd: directory,
+      entry: 'app.main',
+      execute,
+      host: 'darwin-arm64',
+      targets: ['darwin-arm64', 'linux-arm64-musl'],
+      version: reported,
+    })
+    const builds = calls.filter(({ args }) => args[0] === 'build')
+    expect(builds.map(({ env }) => typeof env?.BLOOD_CC)).toEqual(['undefined', 'string'])
+    expect(builds[0]!.args).toContain('thin')
+  })
+
+  test.skipIf(process.platform === 'win32')('translates Clang arguments for Zig', async () => {
+    const bin = join(directory, 'bin')
+    await mkdir(bin)
+    await writeFile(join(bin, 'zig'), '#!/bin/sh\nprintf "%s\\n" "$*"\n', { mode: 0o755 })
+    const options = { cwd: directory, entry: 'app.main', execute, host, version: reported } as const
+    const clang = async (target: Target, args: string[]) => {
+      await build({ ...options, targets: [target] })
+      const { stdout } = await exec('sh', ['-c', script, 'clang', ...args], {
+        env: { ...process.env, BLOOD_MUSL_SYSROOT: '/musl', PATH: `${bin}:${process.env.PATH}` },
+      })
+      return stdout.trim().replace(/'?\/\S*entitlements\.plist'?/, '<entitlements>')
+    }
+
+    const linux = ['--target=x86_64-unknown-linux-musl', '-static', '-L/musl/usr/lib']
+    const mac = ['-o', 'app', '--target=x86_64-apple-macosx15.0', '-Wl,-dead_strip']
+    await expect(clang('linux-x64-musl-baseline', ['--version'])).resolves.toBe('clang --version')
+    await expect(
+      clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.ll']),
+    ).resolves.toBe(`clang ${linux.join(' ')} -c -o a.o -- a.ll`)
+    await expect(
+      clang('linux-x64-musl-baseline', [...linux, '-c', '-o', 'a.o', '--', 'a.c']),
+    ).resolves.toBe('cc -target x86_64-linux-musl -o a.o -static -c a.c')
+    await expect(
+      clang('linux-x64-musl-baseline', [...linux, '@app.rsp', '-Xlinker', 'x', '-lm', '-o', 'app']),
+    ).resolves.toBe('cc -target x86_64-linux-musl -o app -static @app.rsp -lm')
+    await expect(clang('darwin-x64', [...mac, '@app.rsp'])).resolves.toBe(
+      'build-exe -target x86_64-macos.15.0 -lc -dead_strip -fstrip --entitlements <entitlements> -femit-bin=app @app.rsp',
+    )
+  })
+
+  test('reports what this computer cannot build', async () => {
+    const options = { cwd: directory, entry: 'app.main', execute, host, version: '1.2.3' } as const
+
+    const withoutZig: build.Execute = async (command, ...rest) => {
+      if (command === 'zig') throw new Error('ENOENT')
+      return execute(command, ...rest)
+    }
+    await expect(
+      build({ ...options, execute: withoutZig, targets: ['darwin-arm64', 'darwin-x64'] }),
+    ).rejects.toThrow(
+      'Zig is required to build darwin-arm64, darwin-x64 on this computer. Install Zig, or select other targets with --target.',
+    )
+    await expect(
+      build({ ...options, execute: withoutZig, host: 'darwin-arm64', version: reported }),
+    ).rejects.toThrow('Zig is required to build linux-arm64-glibc, linux-x64-glibc-baseline')
+    calls = []
+    await expect(build({ ...options, targets: ['windows-arm64'] })).rejects.toThrow(
+      'Unsupported target: windows-arm64. Supported targets: darwin-arm64, darwin-x64, linux-arm64-glibc',
+    )
+    await expect(build({ ...options, aot: true })).rejects.toThrow('--aot and --no-aot apply only')
+    await expect(build({ ...options, version: undefined })).rejects.toThrow(
+      'Could not resolve a CLI version. Pass --version.',
+    )
+    await expect(build({ ...options, installer: true })).rejects.toThrow(
+      'Could not resolve a public GitHub repository. Pass --repository owner/name.',
+    )
+    expect(calls).toEqual([])
+    await expect(build({ ...options, entry: 'app.missing' })).rejects.toThrow(
+      'Entrypoint does not exist: app.missing',
+    )
+    await expect(build(options)).rejects.toThrow(
+      'The program reports version 1.2.3-20261230055553, expected 1.2.3.',
+    )
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(build({ ...options, execute: missing })).rejects.toThrow('Blood is required')
+  })
+
+  test('claims an entry only inside a Blood project', async () => {
+    for (const options of [
+      { cwd: directory, entry: 'cli.missing.ts' },
+      { cwd: tmpdir(), entry: 'app.main' },
+    ])
+      await expect(build({ ...options, execute, version: '1.2.3' })).rejects.toThrow(
+        'Entrypoint does not exist',
+      )
+    await rm(join(directory, 'workspace.blood'))
+    const result = await build({
+      cwd: join(directory, 'src'),
+      entry: 'app.main',
+      execute,
+      host,
+      version: reported,
+    })
+    expect(result.output).toBe(join(directory, 'src', 'dist', 'binaries'))
+  })
+})
+
+describe('Zig', () => {
+  let installed: string
+
+  const execute: build.Execute = async (command, args) => {
+    if (command !== 'zig') return '1.2.3\n'
+    if (args[0] !== 'build') return
+    const bin = join(args[args.indexOf('--prefix') + 1]!, 'bin')
+    await mkdir(bin, { recursive: true })
+    await writeFile(join(bin, installed), args.slice(0, 3).join(' '))
+  }
+
+  beforeEach(async () => {
+    installed = 'frog'
+    await rm(entry)
+    await writeFile(
+      join(directory, 'build.zig'),
+      'pub fn build(_: *@import("std").Build) void {}\n',
+    )
+    await writeFile(
+      join(directory, 'build.zig.zon'),
+      '.{\n    .name = .frog,\n    .version = "1.2.3",\n    .minimum_zig_version = "0.17.1",\n}\n',
+    )
+  })
+
+  test('builds every target on any computer', async () => {
+    for (const cli of ['.', 'build.zig']) {
+      const result = await build({
+        cwd: directory,
+        entry: cli,
+        execute,
+        host: 'linux-x64-glibc-baseline',
+      })
+      expect(result).toMatchObject({
+        entry: join(directory, 'build.zig'),
+        name: 'frog',
+        output: join(directory, 'dist', 'binaries'),
+        version: '1.2.3',
+      })
+      const contents = await Promise.all(
+        result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
+      )
+      expect(contents).toEqual(
+        [
+          'aarch64-macos',
+          'x86_64-macos',
+          'aarch64-linux-musl',
+          'x86_64-linux-musl',
+          'aarch64-linux-musl',
+          'x86_64-linux-musl',
+        ].map((target) => `build --release=safe -Dtarget=${target}`),
+      )
+    }
+  })
+
+  test('reports a missing program, manifest, and compiler', async () => {
+    const options = { cwd: directory, entry: '.', execute, host: undefined }
+    installed = 'toad'
+    await expect(build(options)).rejects.toThrow(
+      'build.zig does not install a program named frog. Pass --name with one of: toad.',
+    )
+    await expect(build({ ...options, name: 'toad' })).resolves.toMatchObject({ name: 'toad' })
+    await rm(join(directory, 'build.zig.zon'))
+    await expect(build({ ...options, name: 'toad' })).rejects.toThrow(
+      'Could not resolve a CLI version. Add build.zig.zon `version` or pass --version.',
+    )
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(
+      build({ ...options, execute: missing, name: 'toad', version: '1.0.0' }),
+    ).rejects.toThrow('Zig is required')
+  })
+
+  test('leaves a directory with a TypeScript CLI to TypeScript', async () => {
+    await writeFile(entry, 'console.log(1)\n')
+    const bun = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(
+      build({ cwd: directory, entry: '.', execute: bun, name: 'frog', version: '1.0.0' }),
+    ).rejects.toThrow('Bun is required')
+  })
+})
+
+describe('Rust', () => {
+  let builds: string[][]
+  let metadata: Record<string, unknown>
+  const execute: build.Execute = async (command, args) => {
+    if (command !== 'cargo') return '1.2.3\n'
+    if (args[0] === 'metadata') return JSON.stringify(metadata)
+    if (args[0] === '--version') return
+    builds.push(args)
+    const triple = args[args.indexOf('--target') + 1]!
+    const program = args[args.indexOf('--bin') + 1]!
+    const output = join(directory, 'custom', triple, 'release')
+    await mkdir(output, { recursive: true })
+    await writeFile(join(output, program), triple)
+  }
+  const member = (name: string, manifest: string, bins: string[], options = {}) => ({
+    default_run: null,
+    id: name,
+    manifest_path: manifest,
+    name,
+    repository: 'https://github.com/wevm/frog',
+    targets: [{ kind: ['lib'], name }, ...bins.map((bin) => ({ kind: ['bin'], name: bin }))],
+    version: '1.2.3',
+    ...options,
+  })
+
+  beforeEach(async () => {
+    builds = []
+    await rm(entry)
+    const manifest = join(directory, 'Cargo.toml')
+    await writeFile(manifest, '[package]\n')
+    metadata = {
+      packages: [member('frog-cli', await realpath(manifest), ['frog'])],
+      target_directory: join(directory, 'custom'),
+    }
+  })
+
+  test('builds with the package metadata', async () => {
+    const options = { cwd: directory, entry: '.', execute }
+    const result = await build({ ...options, host: 'linux-x64-glibc-baseline', installer: true })
+    expect(result).toMatchObject({
+      entry: join(directory, 'Cargo.toml'),
+      name: 'frog',
+      version: '1.2.3',
+    })
+    expect(result.artifacts).toHaveLength(6)
+    await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
+      "repository='wevm/frog'",
+    )
+    await expect(readFile(result.artifacts[0]!.executable, 'utf8')).resolves.toBe(
+      'aarch64-apple-darwin',
+    )
+    expect(builds[0]).toEqual([
+      'zigbuild',
+      '--release',
+      '--manifest-path',
+      join(directory, 'Cargo.toml'),
+      '--target',
+      'aarch64-apple-darwin',
+      '--package',
+      'frog-cli',
+      '--bin',
+      'frog',
+    ])
+
+    builds = []
+    const mac = { ...options, host: 'darwin-arm64', name: 'toad' } as const
+    await build({ ...mac, targets: ['darwin-x64', 'linux-x64-musl-baseline'] })
+    expect(builds.map((args) => args[0])).toEqual(['build', 'zigbuild'])
+    await expect(
+      build({
+        ...mac,
+        execute: async (command, args, context) => {
+          if (command === 'cargo-zigbuild') throw new Error('ENOENT')
+          return execute(command, args, context)
+        },
+      }),
+    ).rejects.toThrow('cargo-zigbuild is required to build linux-arm64-glibc')
+  })
+
+  test('selects one of several programs', async () => {
+    const options = { cwd: directory, entry: 'Cargo.toml', execute, host: undefined }
+    const targets = ['linux-arm64-musl']
+    const workspace = [
+      member('frog', join(directory, 'frog', 'Cargo.toml'), ['frog', 'frog-dev'], {
+        default_run: 'frog',
+      }),
+      member('toad', join(directory, 'toad', 'Cargo.toml'), ['toad']),
+    ]
+    metadata.packages = workspace
+    metadata.workspace_default_members = ['frog', 'toad']
+    const run = (name?: string) =>
+      build({ ...options, host: 'linux-x64-musl-baseline', name, targets }).then(
+        (result) => result.name,
+      )
+    await expect(run()).resolves.toBe('frog')
+    await expect(run('toad')).resolves.toBe('toad')
+    await expect(run('newt')).rejects.toThrow(
+      'Cargo project has multiple programs. Select one with --name: frog, frog-dev, toad',
+    )
+    metadata.workspace_default_members = []
+    await expect(run()).rejects.toThrow('Cargo project has no program')
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(build({ ...options, execute: missing })).rejects.toThrow('Cargo is required')
+  })
+})
+
+describe('Python', () => {
+  let calls: string[][]
+  let metadata: Record<string, unknown>
+  const execute: build.Execute = async (command, args) => {
+    if (command !== 'uv') return '1.2.3\n'
+    if (args[0] === 'run') return JSON.stringify(metadata)
+    if (args[0] === '--version') return
+    calls.push(args)
+    const option = (name: string) => args[args.indexOf(name) + 1]!
+    // pex adds the platform to the name.
+    if (args.includes('pex'))
+      await writeFile(
+        `${option('--output-file')}-${option('--scie-platform')}`,
+        `${option('--scie-platform')} ${option('--entry-point')} ${option('--scie-python-version')}`,
+      )
+  }
+
+  beforeEach(async () => {
+    calls = []
+    metadata = {
+      scripts: { frog: 'frog.cli:main' },
+      urls: { Homepage: 'https://frog.dev', Repository: 'https://github.com/wevm/frog' },
+      version: '1.2.3',
+    }
+    await rm(entry)
+    await writeFile(join(directory, 'pyproject.toml'), '[project]\n')
+  })
+
+  test('builds every target on any computer with its own wheels', async () => {
+    const result = await build({
+      cwd: directory,
+      entry: '.',
+      execute,
+      host: 'linux-x64-musl-baseline',
+      installer: true,
+    })
+    expect(result).toMatchObject({ name: 'frog', version: '1.2.3' })
+    await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
+      "repository='wevm/frog'",
+    )
+    const contents = await Promise.all(
+      result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
+    )
+    expect(contents).toEqual(
+      [
+        'macos-aarch64',
+        'macos-x86_64',
+        'linux-aarch64',
+        'linux-x86_64',
+        'musl-linux-aarch64',
+        'musl-linux-x86_64',
+      ].map((platform) => `${platform} frog.cli:main 3.13`),
+    )
+    const installs = calls.filter((args) => args[0] === 'pip')
+    expect(installs.map((args) => args[args.indexOf('--python-platform') + 1])).toEqual([
+      'aarch64-apple-darwin',
+      'x86_64-apple-darwin',
+      'aarch64-manylinux_2_28',
+      'x86_64-manylinux_2_28',
+      'aarch64-unknown-linux-musl',
+      'x86_64-unknown-linux-musl',
+    ])
+    expect(calls.some((args) => args[0] === 'export')).toBe(false)
+  })
+
+  test('uses the lockfile and the Python version of the project', async () => {
+    await writeFile(join(directory, 'uv.lock'), '')
+    await mkdir(join(directory, 'cli'))
+    await writeFile(join(directory, 'cli', 'pyproject.toml'), '[project]\n')
+    await writeFile(join(directory, 'cli', '.python-version'), '3.12.4\n')
+    const result = await build({
+      cwd: join(directory, 'cli'),
+      entry: 'pyproject.toml',
+      execute,
+      host: undefined,
+      targets: ['linux-arm64-musl'],
+    })
+    await expect(readFile(result.artifacts[0]!.executable, 'utf8')).resolves.toBe(
+      'musl-linux-aarch64 frog.cli:main 3.12',
+    )
+    const requirements = calls[0]![calls[0]!.indexOf('--output-file') + 1]!
+    expect(calls[0]!.slice(0, 2)).toEqual(['export', '--frozen'])
+    expect(calls[1]).toEqual(expect.arrayContaining(['--requirements', requirements]))
+  })
+
+  test('selects one of several programs', async () => {
+    const options = {
+      cwd: directory,
+      entry: '.',
+      execute,
+      host: undefined,
+      targets: ['darwin-arm64'],
+    }
+    metadata.scripts = { frog: 'frog:main', toad: 'toad:main' }
+    await expect(build({ ...options, name: 'toad' })).resolves.toMatchObject({ name: 'toad' })
+    await expect(build(options)).rejects.toThrow(
+      'Python project has multiple programs. Select one with --name: frog, toad',
+    )
+    metadata = {}
+    await expect(build(options)).rejects.toThrow(
+      'Python project has no program in [project.scripts]',
+    )
+    metadata = { scripts: { frog: 'frog:main' } }
+    await expect(build(options)).rejects.toThrow(
+      'Could not resolve a CLI version. Add pyproject.toml `version` or pass --version.',
+    )
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(build({ ...options, execute: missing })).rejects.toThrow('uv is required')
+  })
 })
 
 function nativeTarget(): Target | undefined {

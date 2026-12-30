@@ -6,7 +6,7 @@ import * as BinaryBuild from '../internal/binaryBuild.js'
 export default Cli.command({
   description: 'Build standalone binaries.',
   args: z.object({
-    entry: z.string().describe('CLI entrypoint file or project directory'),
+    entry: z.string().describe('CLI entrypoint file, project directory, or Blood main function'),
   }),
   options: z.object({
     aot: z

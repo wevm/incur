@@ -48,9 +48,14 @@
 - **Test binaries on each platform** — the `binaries` CI job runs the standalone-binary tests on every native runner, because each one can only compile its own target ahead of time.
 - **Release from one Linux action** — run `release@v1` as a step on `ubuntu-latest` with `contents: write`; it compiles the runner's Linux target ahead of time and cross-compiles the other unsigned assets with the JIT.
 - **Infer release action inputs** — default to `./src/bin.ts`, derive the CLI name and stable version, and treat `entry`, `name`, and `release_tag` as overrides.
-- **Append to existing releases** — default to the latest published release, require its tag to match the package version, and never create or modify releases or tags.
+- **Append to existing TypeScript releases** — default to the latest published release, require its tag to match the package version, and never create or modify releases or tags.
 - **Trust action release inputs** — install, build, and upload share one job's write permission; `persist-credentials: false` does not create a permission boundary.
 - **Limit smoke tests to the runner** — test only matching-architecture Linux glibc and musl assets; native macOS and Windows tests and signing stay out of scope.
+- **Keep languages behind one contract** — `Language` in `src/internal/binaryLanguage.ts` detects a project, checks its tools, and compiles one target. `binaryBuild.ts` and `binaryInstaller.ts` own asset names, compression, checksums, and installers, and never branch on a language.
+- **Compare every language with TypeScript** — a language in `incur build` has a fixture in `langs/_binaries`, and `compare.ts` checks its release files, installer, program, and errors.
+- **Release every language with one action** — `release_tag` or the TypeScript default names a release that exists and gets the files; other languages create theirs from a draft, or skip a released version. No existing file or release changes.
+- **Cross-compile with Zig** — Zig carries the system libraries of macOS and Linux, so one Linux computer builds every target: Blood through the script in `binaryBlood.ts`, Rust through `cargo-zigbuild`. Only a Mac builds its own programs without it.
+- **Match the promised CPU** — `baseline` assets must start without AVX2, so override a compiler that defaults to it.
 - **Install musl runtime libraries** — Bun musl executables require `libstdc++` and `libgcc`; install both before Alpine smoke tests.
 - **Test spaced version overrides** — command-local `--version <value>` must not be consumed as the root boolean `--version` flag.
 

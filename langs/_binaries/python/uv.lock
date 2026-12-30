@@ -1,0 +1,30 @@
+version = 1
+revision = 5
+requires-python = ">=3.11"
+
+[[package]]
+name = "frog"
+version = "1.2.3"
+source = { editable = "." }
+dependencies = [
+    { name = "incur-cli" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "incur-cli", directory = "../../python" }]
+
+[[package]]
+name = "incur-cli"
+version = "0.13.1"
+source = { directory = "../../python" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "coverage", specifier = ">=7.10" },
+    { name = "inline-snapshot", specifier = ">=0.23" },
+    { name = "pyright", specifier = ">=1.1.400" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.12" },
+]

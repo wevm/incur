@@ -1,0 +1,10 @@
+.{
+    .name = .frog,
+    .version = "1.2.3",
+    .fingerprint = 0x59cf486eb9171770,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .incur = .{ .path = "../../zig" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

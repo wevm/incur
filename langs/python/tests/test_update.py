@@ -5,6 +5,7 @@ package managers that cannot start.
 from __future__ import annotations
 
 import io
+import subprocess
 import sys
 from pathlib import Path
 
@@ -59,6 +60,22 @@ Update available for kit:
         )
     )
     assert sorted(cache.parent.iterdir()) == [cache]
+
+
+def test_standalone_program_refreshes_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def start(command: list[str], **_: object) -> None:
+        calls.append(command)
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(sys, "argv", ["/bin/kit"])
+    monkeypatch.setenv("SCIE", "/bin/kit")
+    cli = kit(incur.Update(interval=0, check=lambda _: "2.0.0"))
+    assert serve(cli, {"HOME": str(tmp_path)}, "ping", tty=True) == (0, "pong\n")
+    assert calls == [["/bin/kit", "--incur-update-check"]]
 
 
 def test_async_installers(tmp_path: Path) -> None:

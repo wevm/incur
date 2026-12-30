@@ -1059,7 +1059,7 @@ $ my-cli whoami
 
 ### Standalone binaries
 
-Build standalone macOS, Linux, and Windows executables with Bun:
+Build standalone macOS, Linux, and Windows executables. TypeScript CLIs compile with Bun, and [CLIs in other languages](./docs/binaries.md#other-languages) with their own compiler:
 
 ```sh
 incur build ./src/bin.ts --installer
@@ -1067,7 +1067,7 @@ incur build ./src/bin.ts --installer
 
 The default build creates unsigned binaries for every supported platform. Add `--installer` to include shell installation scripts.
 
-Copy this workflow to `.github/workflows/binary-release.yml` to prepare a release and upload its unsigned binaries:
+Copy this workflow to `.github/workflows/binary-release.yml` to build, test, and release the binaries. It is the same for every language:
 
 ```yaml
 name: Binary Release
@@ -1087,6 +1087,8 @@ jobs:
       - id: release
         uses: wevm/incur/release@v1
 ```
+
+A TypeScript CLI gets the binaries in its latest GitHub release. For a CLI in Blood, Python, Rust, or Zig, the action creates the release of the current version, or does nothing when it exists. The [guide](./docs/binaries.md#release-action) lists every input, such as a release for each push.
 
 After the release is published, users can install without a package manager:
 
