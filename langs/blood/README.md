@@ -308,7 +308,15 @@ my-cli users --token-limit 20 --token-offset 20  # page through long output
 
 ### Release builds
 
-On Linux, build the binary you ship for musl. It links statically, so it starts about a third faster and runs on any distribution:
+[`incur build`](https://github.com/wevm/incur/blob/main/docs/binaries.md#blood) compiles the CLI for macOS and Linux and writes the compressed release assets, their checksums, and an installer:
+
+```sh
+npx incur build app.main --version 0.1.0 --installer --repository owner/my-cli
+```
+
+A [reusable workflow](https://github.com/wevm/incur/blob/main/docs/binaries.md#release-workflow-for-other-languages) builds each platform and publishes the GitHub release.
+
+To build one binary yourself on Linux, compile it for musl. It links statically, so it starts about a third faster and runs on any distribution:
 
 ```sh
 blood build app.main --release --opt s --lto thin --target x86_64-unknown-linux-musl -o my-cli

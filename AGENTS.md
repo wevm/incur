@@ -51,6 +51,10 @@
 - **Append to existing releases** — default to the latest published release, require its tag to match the package version, and never create or modify releases or tags.
 - **Trust action release inputs** — install, build, and upload share one job's write permission; `persist-credentials: false` does not create a permission boundary.
 - **Limit smoke tests to the runner** — test only matching-architecture Linux glibc and musl assets; native macOS and Windows tests and signing stay out of scope.
+- **Keep languages behind one contract** — `Language` in `src/internal/binaryLanguage.ts` detects a project, limits its targets, and compiles one of them. `binaryBuild.ts` and `binaryInstaller.ts` own asset names, compression, checksums, and installers, and never branch on a language.
+- **Compare every language with TypeScript** — a language in `incur build` has a fixture in `langs/_binaries`, and `compare.ts` checks its release files, installer, program, and errors.
+- **Release other languages from the workflow** — `release-binaries.yml` builds on more than one runner, creates the release from a draft, and writes from one job that runs no project code. It never changes an existing release.
+- **Match the promised CPU** — `baseline` assets must start without AVX2, so override a compiler that defaults to it.
 - **Install musl runtime libraries** — Bun musl executables require `libstdc++` and `libgcc`; install both before Alpine smoke tests.
 - **Test spaced version overrides** — command-local `--version <value>` must not be consumed as the root boolean `--version` flag.
 

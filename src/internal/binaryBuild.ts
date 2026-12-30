@@ -4,11 +4,12 @@ import * as fs from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import * as path from 'node:path'
 import * as stream from 'node:stream/promises'
-import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as zlib from 'node:zlib'
 
+import { blood } from './binaryBlood.js'
 import * as BinaryInstaller from './binaryInstaller.js'
-import { discover as discoverFsCommands, manifestKey } from './fsCommands.js'
+import type { Language, Project } from './binaryLanguage.js'
+import { resolve, typescript } from './binaryTypescript.js'
 
 /** Canonical standalone-binary targets supported by Incur. */
 export const targets = [
@@ -25,127 +26,99 @@ export const targets = [
 /** A canonical standalone-binary target. */
 export type Target = (typeof targets)[number]
 
-const definitions: Record<Target, { bun: string; windows: boolean }> = {
-  'darwin-arm64': { bun: 'bun-darwin-arm64', windows: false },
-  'darwin-x64': { bun: 'bun-darwin-x64-baseline', windows: false },
-  'linux-arm64-glibc': { bun: 'bun-linux-arm64', windows: false },
-  'linux-arm64-musl': { bun: 'bun-linux-arm64-musl', windows: false },
-  'linux-x64-glibc-baseline': { bun: 'bun-linux-x64-baseline', windows: false },
-  'linux-x64-musl-baseline': { bun: 'bun-linux-x64-musl-baseline', windows: false },
-  'windows-arm64': { bun: 'bun-windows-arm64', windows: true },
-  'windows-x64-baseline': { bun: 'bun-windows-x64-baseline', windows: true },
-}
+/** Languages in the order in which they may claim an entry. */
+const languages: Language[] = [typescript, blood]
 
-/** Builds compressed standalone executables with embedded release metadata. */
+/** Builds compressed standalone executables, checksums, and installers for a CLI of any language. */
 export async function build(options: build.Options): Promise<build.Result> {
   const cwd = path.resolve(options.cwd ?? process.cwd())
-  const resolved = await resolveEntry(options.entry, cwd, options.name)
-  const metadata = await findPackage(path.dirname(resolved.entry))
-  const name = normalizeName(options.name ?? resolveName(metadata?.value, resolved.binName))
-  const version = normalizeVersion(options.version ?? metadata?.value.version)
+  const execute = options.execute ?? executeCommand
+  const project = await detect({ cwd, entry: options.entry, execute, name: options.name })
+  const { manifest } = project
+  const name = normalizeName(options.name ?? project.name, manifest)
+  const version = normalizeVersion(options.version ?? project.version, manifest)
   const output = options.output
     ? path.resolve(cwd, options.output)
-    : path.join(metadata?.directory ?? path.dirname(resolved.entry), 'dist', 'binaries')
-  const selected = normalizeTargets(options.targets)
+    : path.join(project.directory, 'dist', 'binaries')
+  const prebuilt = options.prebuilt ? path.resolve(cwd, options.prebuilt) : undefined
   const host = 'host' in options ? options.host : hostTarget()
   const { aot } = options
-  if (aot === true) {
-    const cross = selected.filter((target) => target !== host)
-    if (cross.length > 0)
+  if (aot !== undefined && !project.aot)
+    throw new Error('--aot and --no-aot apply only to TypeScript and JavaScript CLIs.')
+  const limit = project.limit?.({ aot, host })
+  const requested = normalizeTargets(options.targets, project.targets)
+  const selected = requested ?? (limit?.default && !prebuilt ? limit.targets : project.targets)
+  const compiled = await withoutPrebuilt(selected, name, prebuilt)
+  if (limit) {
+    const rest = compiled.filter((target) => !limit.targets.includes(target))
+    if (rest.length > 0 || selected.length === 0)
       throw new Error(
-        `Ahead-of-time compilation only builds for this computer (${host ?? 'unsupported platform'}). Build ${cross.join(', ')} on ${cross.length === 1 ? 'its' : 'their'} own platform, or pass --no-aot.`,
+        `${limit.reason} (${host ?? 'unsupported platform'}). Build ${(rest.length > 0 ? rest : project.targets).join(', ')} on ${rest.length === 1 ? 'its' : 'their'} own platform${limit.alternative ? `, or ${limit.alternative}` : ''}.`,
       )
   }
-  if (options.installer && selected.length !== targets.length)
+  if (options.installer && project.updates && selected.length !== project.targets.length)
     throw new Error('Installers require the full target matrix. Omit --target with --installer.')
   const repository = options.installer
-    ? normalizeRepository(options.repository ?? metadata?.value.repository)
+    ? normalizeRepository(options.repository ?? project.repository)
     : undefined
   if (options.installer && !repository)
     throw new Error(
-      'Could not resolve a public GitHub repository. Add package.json `repository` or pass --repository owner/name.',
+      `Could not resolve a public GitHub repository. ${manifest ? `Add ${manifest} \`repository\` or pass` : 'Pass'} --repository owner/name.`,
     )
-  const tag = options.tag ?? `v${version}`
-  if (repository)
-    BinaryInstaller.generate({
-      name,
-      repository,
-      tag,
-      version,
-    })
-  if (repository) await assertInstallerOutput(output)
-  const execute = options.execute ?? executeCommand
-  const bun = options.bun ?? 'bun'
-
-  try {
-    await execute(bun, ['--version'], { cwd })
-  } catch (error) {
-    throw new Error('Bun is required to build standalone binaries. Install Bun and try again.', {
-      cause: error,
-    })
-  }
+  const installer = repository
+    ? {
+        name,
+        repository,
+        suffix: !project.updates,
+        tag: options.tag ?? `v${version}`,
+        targets: selected,
+        version,
+      }
+    : undefined
+  if (installer) BinaryInstaller.generate(installer)
+  if (installer) await assertInstallerOutput(output)
 
   await fsPromises.mkdir(path.dirname(output), { recursive: true })
   const staging = await fsPromises.mkdtemp(path.join(path.dirname(output), '.incur-build-'))
 
   try {
-    // Prevent Bun from treating a CLI's default export as an auto-started server.
-    const entry = path.join(staging, 'entry.ts')
-    const source = resolved.entry.replaceAll(path.sep, '/')
-    const entrySource = await fsPromises.readFile(resolved.entry, 'utf8')
-    // Compiled executables cannot scan source modules, so the route directory must be statically inferable.
-    const fsCommandsRoots = resolveFsCommandsRoots(resolved.entry, entrySource)
-    const fsCommands = await Promise.all(
-      fsCommandsRoots.map((root) => discoverFsCommands(root.directory, { exclude: root.exclude })),
-    )
-    const manifest =
-      fsCommands.length > 0
-        ? `globalThis[Symbol.for(${JSON.stringify(manifestKey)})] = [${fsCommands
-            .map(
-              (routes) =>
-                `[${routes
-                  .map(
-                    (route) =>
-                      `{ load: () => import(${JSON.stringify(route.file.replaceAll(path.sep, '/'))}).then((module) => module.default), file: ${JSON.stringify(route.file)}, segments: ${JSON.stringify(route.segments)} }`,
-                  )
-                  .join(', ')}]`,
-            )
-            .join(', ')}]\n`
-        : ''
-    await fsPromises.writeFile(entry, `${manifest}await import(${JSON.stringify(source)})\n`)
+    const context = { bun: options.bun ?? 'bun', cwd, execute, staging }
+    if (compiled.length > 0) await project.prepare?.(context)
     const artifacts: build.Artifact[] = []
     for (const target of selected) {
-      const definition = definitions[target]
-      const executableName = `${name}-${target}${definition.windows ? '.exe' : ''}`
+      const executableName = `${name}-${target}${isWindows(target) ? '.exe' : ''}`
       const executable = path.join(staging, executableName)
       const asset = `${executable}.gz`
-      // Bun compiles ahead of time only for the platform it runs on.
-      const native = aot ?? target === host
-      const args = [
-        'build',
-        entry,
-        '--compile',
-        native ? '--aot' : '--no-aot',
-        `--target=${definition.bun}`,
-        `--outfile=${executable}`,
-        '--define',
-        `__INCUR_BINARY_NAME__=${JSON.stringify(name)}`,
-        '--define',
-        `__INCUR_BINARY_TARGET__=${JSON.stringify(target)}`,
-        '--define',
-        `__INCUR_BINARY_VERSION__=${JSON.stringify(version)}`,
-      ]
-
-      try {
-        await execute(bun, args, { cwd, target })
-      } catch (error) {
-        throw new Error(`Failed to build target ${target}: ${errorMessage(error)}`, {
-          cause: error,
-        })
-      }
+      const result = await (async () => {
+        // Another computer built this program.
+        if (!compiled.includes(target))
+          return fsPromises.copyFile(path.join(prebuilt!, executableName), executable)
+        try {
+          return await project.compile({
+            ...context,
+            aot,
+            file: executable,
+            host,
+            name,
+            target,
+            version,
+          })
+        } catch (error) {
+          throw new Error(`Failed to build target ${target}: ${errorMessage(error)}`, {
+            cause: error,
+          })
+        }
+      })()
 
       await assertFile(executable, target)
-      if (!definition.windows) await fsPromises.chmod(executable, 0o755)
+      if (!isWindows(target)) await fsPromises.chmod(executable, 0o755)
+      if (project.versionHint && target === host) {
+        const reported = (await execute(executable, ['--version'], { cwd }))?.trim()
+        if (reported !== version)
+          throw new Error(
+            `The program reports version ${reported || 'unknown'}, expected ${version}. ${project.versionHint}`,
+          )
+      }
       await stream.pipeline(
         fs.createReadStream(executable),
         zlib.createGzip({ level: zlib.constants.Z_BEST_COMPRESSION }),
@@ -153,7 +126,7 @@ export async function build(options: build.Options): Promise<build.Result> {
       )
 
       artifacts.push({
-        aot: native,
+        ...result,
         asset: path.join(output, path.basename(asset)),
         executable: path.join(output, executableName),
         sha256: await digest(asset),
@@ -167,14 +140,8 @@ export async function build(options: build.Options): Promise<build.Result> {
         .map((artifact) => `${artifact.sha256}  ${path.basename(artifact.asset)}`)
         .join('\n') + '\n'
     await fsPromises.writeFile(path.join(staging, 'SHA256SUMS'), checksumContents)
-    const generated = repository
-      ? await BinaryInstaller.write({
-          name,
-          output: staging,
-          repository,
-          tag,
-          version,
-        })
+    const generated = installer
+      ? await BinaryInstaller.write({ ...installer, output: staging })
       : undefined
     await fsPromises.mkdir(output, { recursive: true })
     await cleanOutput(output, name)
@@ -185,17 +152,20 @@ export async function build(options: build.Options): Promise<build.Result> {
         artifact.executable,
       )
       await fsPromises.copyFile(path.join(staging, path.basename(artifact.asset)), artifact.asset)
-      if (!definitions[artifact.target].windows) await fsPromises.chmod(artifact.executable, 0o755)
+      if (!isWindows(artifact.target)) await fsPromises.chmod(artifact.executable, 0o755)
     }
     await fsPromises.copyFile(path.join(staging, 'SHA256SUMS'), checksums)
     const installers = generated
       ? {
-          powershell: path.join(output, path.basename(generated.powershellPath)),
+          ...(generated.powershellPath
+            ? { powershell: path.join(output, path.basename(generated.powershellPath)) }
+            : {}),
           shell: path.join(output, path.basename(generated.shellPath)),
         }
       : undefined
     if (generated && installers) {
-      await fsPromises.copyFile(generated.powershellPath, installers.powershell)
+      if (generated.powershellPath && installers.powershell)
+        await fsPromises.copyFile(generated.powershellPath, installers.powershell)
       await fsPromises.copyFile(generated.shellPath, installers.shell)
       await fsPromises.chmod(installers.shell, 0o755)
     }
@@ -203,7 +173,7 @@ export async function build(options: build.Options): Promise<build.Result> {
     return {
       artifacts,
       checksums,
-      entry: resolved.entry,
+      entry: project.entry,
       ...(installers ? { installers } : {}),
       name,
       output,
@@ -214,91 +184,41 @@ export async function build(options: build.Options): Promise<build.Result> {
   }
 }
 
-type FsCommandsRoot = {
-  directory: string
-  exclude?: string | undefined
+/** Returns the project of the first language that claims the entry. */
+async function detect(options: Language.DetectOptions): Promise<Project> {
+  for (const language of languages) {
+    const project = await language.detect(options)
+    if (project) return project
+  }
+  // No language claims the entry, so this reports what is missing.
+  return resolve(options)
 }
 
-function resolveFsCommandsRoots(entry: string, source: string): FsCommandsRoot[] {
-  return findFsCalls(source).map(({ end, start }) => {
-    const args = source.slice(start, end)
-    if (args.trim() === '') return { directory: path.dirname(entry), exclude: entry }
-
-    const match = args.match(
-      /^\s*new\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)\s*$/,
-    )
-    if (match?.[2]) return { directory: fileURLToPath(new URL(match[2], pathToFileURL(entry))) }
-    throw new Error(
-      'Standalone builds require `fs()` or `fs(new URL("./path/", import.meta.url))` so routes can be embedded.',
-    )
+/** Returns the targets that need compiling because `directory` does not hold their programs. */
+async function withoutPrebuilt(
+  selected: Target[],
+  name: string,
+  directory: string | undefined,
+): Promise<Target[]> {
+  if (!directory) return selected
+  const files = await fsPromises.readdir(directory).catch((error: unknown) => {
+    throw new Error(`Could not read prebuilt programs: ${directory}`, { cause: error })
   })
+  return selected.filter(
+    (target) => !files.includes(`${name}-${target}${isWindows(target) ? '.exe' : ''}`),
+  )
 }
 
-function findFsCalls(source: string): { end: number; start: number }[] {
-  const code = maskNonCode(source)
-  const calls: { end: number; start: number }[] = []
-  const pattern = /\.fs\s*\(/g
-  for (let match = pattern.exec(code); match; match = pattern.exec(code)) {
-    const open = code.indexOf('(', match.index)
-    let depth = 1
-    let index = open + 1
-    for (; index < code.length && depth > 0; index++) {
-      if (code[index] === '(') depth++
-      else if (code[index] === ')') depth--
-    }
-    if (depth > 0) break
-    calls.push({ end: index - 1, start: open + 1 })
-    pattern.lastIndex = index
-  }
-  return calls
-}
-
-function maskNonCode(source: string): string {
-  const result = [...source]
-  const mask = (index: number) => {
-    if (source[index] !== '\n' && source[index] !== '\r') result[index] = ' '
-  }
-
-  for (let index = 0; index < source.length; index++) {
-    const char = source[index]
-    const next = source[index + 1]
-    if (char === '/' && next === '/') {
-      mask(index++)
-      mask(index)
-      while (index + 1 < source.length && source[index + 1] !== '\n') mask(++index)
-      continue
-    }
-    if (char === '/' && next === '*') {
-      mask(index++)
-      mask(index)
-      while (index + 1 < source.length) {
-        mask(++index)
-        if (source[index - 1] === '*' && source[index] === '/') break
-      }
-      continue
-    }
-    if (char !== "'" && char !== '"' && char !== '`') continue
-
-    const quote = char
-    mask(index)
-    while (index + 1 < source.length) {
-      const current = source[++index]
-      mask(index)
-      if (current === '\\') {
-        if (index + 1 < source.length) mask(++index)
-        continue
-      }
-      if (current === quote) break
-    }
-  }
-  return result.join('')
+/** Returns whether a target is an `.exe`. */
+function isWindows(target: Target): boolean {
+  return target.startsWith('windows-')
 }
 
 export declare namespace build {
   /** A built executable and its compressed release asset. */
   type Artifact = {
-    /** Whether Bun compiled the executable ahead of time. */
-    aot: boolean
+    /** Whether Bun compiled the executable ahead of time. Only TypeScript CLIs report it. */
+    aot?: boolean | undefined
     /** Absolute path to the compressed release asset. */
     asset: string
     /** Absolute path to the runnable executable. */
@@ -309,16 +229,8 @@ export declare namespace build {
     target: Target
   }
 
-  /** Command execution context. */
-  type ExecuteContext = {
-    /** Project working directory. */
-    cwd: string
-    /** Target being compiled, when applicable. */
-    target?: Target | undefined
-  }
-
-  /** Command executor used for Bun discovery and compilation. */
-  type Execute = (command: string, args: string[], context: ExecuteContext) => Promise<void>
+  /** Command executor used for compiler discovery and compilation. */
+  type Execute = Language.Execute
 
   /** Standalone-binary build options. */
   type Options = {
@@ -332,23 +244,31 @@ export declare namespace build {
     bun?: string | undefined
     /** Working directory used to resolve relative paths. */
     cwd?: string | undefined
-    /** CLI entrypoint file or project directory. */
+    /** CLI entrypoint file, project directory, or main function of a Blood CLI. */
     entry: string
     /** Command executor override used by tests and build integrations. */
     execute?: Execute | undefined
     /** Target of the build computer, used by tests. Defaults to the detected target. */
     host?: Target | undefined
-    /** Generate release-pinned shell and PowerShell installers. */
+    /** Generate release-pinned installers for the selected targets. */
     installer?: boolean | undefined
     /** CLI name override. */
     name?: string | undefined
     /** Output directory, relative to `cwd` by default. */
     output?: string | undefined
+    /**
+     * Directory of programs named `<name>-<target>` that other computers built. They are packaged
+     * instead of compiled.
+     */
+    prebuilt?: string | undefined
     /** Public GitHub repository used by generated installers. */
     repository?: string | undefined
     /** Exact GitHub release tag used by generated installers. */
     tag?: string | undefined
-    /** Canonical targets to build. Defaults to the full supported matrix. */
+    /**
+     * Canonical targets to build. Defaults to every target of the language, or to those this
+     * computer can build when its compiler links only for one operating system.
+     */
     targets?: string[] | undefined
     /** CLI version override. */
     version?: string | undefined
@@ -365,8 +285,8 @@ export declare namespace build {
     /** Generated initial-install scripts. */
     installers?:
       | {
-          /** Absolute path to `install.ps1`. */
-          powershell: string
+          /** Absolute path to `install.ps1`, when a target runs on Windows. */
+          powershell?: string | undefined
           /** Absolute path to `install.sh`. */
           shell: string
         }
@@ -380,110 +300,21 @@ export declare namespace build {
   }
 }
 
-type Package = {
-  bin?: Record<string, string> | string | undefined
-  name?: string | undefined
-  repository?: { url?: string | undefined } | string | undefined
-  version?: string | undefined
-}
-
-type ResolvedEntry = {
-  binName?: string | undefined
-  entry: string
-}
-
-async function resolveEntry(
-  input: string,
-  cwd: string,
-  name: string | undefined,
-): Promise<ResolvedEntry> {
-  const resolved = path.resolve(cwd, input)
-  const stat = await fsPromises.stat(resolved).catch(() => undefined)
-  if (!stat) throw new Error(`Entrypoint does not exist: ${resolved}`)
-  if (stat.isFile()) return { entry: resolved }
-  if (!stat.isDirectory()) throw new Error(`Entrypoint is not a file or directory: ${resolved}`)
-
-  const metadata = await readPackage(resolved)
-  const bin = metadata?.bin
-  if (typeof bin === 'string') return resolveFile(path.resolve(resolved, bin))
-  if (bin && typeof bin === 'object') {
-    const entries = Object.entries(bin)
-    const selected = (() => {
-      // An explicit matching name selects its package binary.
-      if (name && bin[name]) return [name, bin[name]] as const
-      // A single package binary is unambiguous.
-      if (entries.length === 1) return entries[0]
-      // Multiple package binaries require the caller to choose.
-      return undefined
-    })()
-    if (!selected)
-      throw new Error(
-        `Project has multiple package binaries. Pass an entry file or select one with --name: ${resolved}`,
-      )
-    const result = await resolveFile(path.resolve(resolved, selected[1]))
-    return { ...result, binName: selected[0] }
-  }
-
-  return resolveFile(path.join(resolved, 'cli.ts'))
-}
-
-async function resolveFile(entry: string): Promise<ResolvedEntry> {
-  const stat = await fsPromises.stat(entry).catch(() => undefined)
-  if (!stat?.isFile()) throw new Error(`Entrypoint does not exist: ${entry}`)
-  return { entry }
-}
-
-async function findPackage(
-  directory: string,
-): Promise<{ directory: string; value: Package } | undefined> {
-  let current = directory
-  while (true) {
-    const value = await readPackage(current)
-    if (value) return { directory: current, value }
-    const parent = path.dirname(current)
-    if (parent === current) return undefined
-    current = parent
-  }
-}
-
-async function readPackage(directory: string): Promise<Package | undefined> {
-  const file = path.join(directory, 'package.json')
-  const contents = await fsPromises.readFile(file, 'utf8').catch((error: unknown) => {
-    if (isNodeError(error) && error.code === 'ENOENT') return undefined
-    throw new Error(`Could not read package metadata: ${file}`, { cause: error })
-  })
-  if (contents === undefined) return undefined
-  try {
-    return JSON.parse(contents)
-  } catch (error) {
-    throw new Error(`Invalid package metadata: ${file}`, { cause: error })
-  }
-}
-
-function resolveName(
-  metadata: Package | undefined,
-  binName: string | undefined,
-): string | undefined {
-  if (binName) return binName
-  if (!metadata?.name) return undefined
-  return metadata.name.includes('/')
-    ? metadata.name.slice(metadata.name.lastIndexOf('/') + 1)
-    : metadata.name
-}
-
-function normalizeName(value: string | undefined): string {
+function normalizeName(value: string | undefined, manifest: string | undefined): string {
   const name = value?.trim()
   if (!name)
-    throw new Error('Could not resolve a CLI name. Add package.json `name` or pass --name.')
+    throw new Error(
+      `Could not resolve a CLI name. ${manifest ? `Add ${manifest} \`name\` or pass` : 'Pass'} --name.`,
+    )
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) throw new Error(`Invalid CLI name: ${name}`)
   return name
 }
 
-function normalizeVersion(value: string | undefined): string {
+function normalizeVersion(value: string | undefined, manifest: string | undefined): string {
   const version = value?.trim()
   if (!version)
     throw new Error(
-      'Could not resolve a CLI version. Add package.json `version` or pass --version.',
+      `Could not resolve a CLI version. ${manifest ? `Add ${manifest} \`version\` or pass` : 'Pass'} --version.`,
     )
   return version
 }
@@ -510,15 +341,16 @@ function normalizeRepository(
   return repository
 }
 
-function normalizeTargets(values: string[] | undefined): Target[] {
-  if (!values?.length) return [...targets]
+/** Returns the selected targets, or `undefined` when the caller selects none. */
+function normalizeTargets(values: string[] | undefined, supported: Target[]): Target[] | undefined {
+  if (!values?.length) return undefined
   const selected = [
     ...new Set(values.flatMap((value) => value.split(',').map((item) => item.trim()))),
   ]
-  const invalid = selected.filter((target) => !targets.includes(target as Target))
+  const invalid = selected.filter((target) => !supported.includes(target as Target))
   if (invalid.length > 0)
     throw new Error(
-      `Unsupported target${invalid.length === 1 ? '' : 's'}: ${invalid.join(', ')}. Supported targets: ${targets.join(', ')}`,
+      `Unsupported target${invalid.length === 1 ? '' : 's'}: ${invalid.join(', ')}. Supported targets: ${supported.join(', ')}`,
     )
   return selected as Target[]
 }
@@ -529,7 +361,7 @@ async function cleanOutput(directory: string, name: string): Promise<void> {
   for (const file of ['install.ps1', 'install.sh'])
     if (await installerState(path.join(directory, file))) files.add(file)
   for (const target of targets) {
-    const extension = definitions[target].windows ? '.exe' : ''
+    const extension = isWindows(target) ? '.exe' : ''
     const executable = `${name}-${target}${extension}`
     files.add(executable)
     files.add(`${executable}.gz`)
@@ -576,7 +408,7 @@ async function installerState(file: string): Promise<boolean | undefined> {
 
 function isBinaryAsset(file: string): boolean {
   return targets.some((target) => {
-    const extension = definitions[target].windows ? '.exe' : ''
+    const extension = isWindows(target) ? '.exe' : ''
     return file.endsWith(`-${target}${extension}.gz`)
   })
 }
@@ -608,7 +440,8 @@ function isMusl(): boolean {
 
 async function assertFile(file: string, target: Target): Promise<void> {
   const stat = await fsPromises.stat(file).catch(() => undefined)
-  if (!stat?.isFile()) throw new Error(`Bun did not produce an executable for target ${target}.`)
+  if (!stat?.isFile())
+    throw new Error(`The compiler did not produce an executable for target ${target}.`)
 }
 
 async function digest(file: string): Promise<string> {
@@ -620,15 +453,15 @@ async function digest(file: string): Promise<string> {
 function executeCommand(
   command: string,
   args: string[],
-  context: build.ExecuteContext,
-): Promise<void> {
+  context: Language.ExecuteContext,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     childProcess.execFile(
       command,
       args,
-      { cwd: context.cwd, maxBuffer: 10 * 1024 * 1024 },
+      { cwd: context.cwd, env: { ...process.env, ...context.env }, maxBuffer: 10 * 1024 * 1024 },
       (error, stdout, stderr) => {
-        if (!error) return resolve()
+        if (!error) return resolve(stdout)
         reject(new Error(stderr.trim() || stdout.trim() || error.message))
       },
     )

@@ -1,8 +1,12 @@
 # Standalone binaries
 
-Incur compiles a TypeScript or JavaScript CLI into standalone executables for
-macOS, Linux, and Windows. Each executable includes the Bun runtime. Users do
-not need Node.js, Bun, Incur, or a package installation to run the executable.
+Incur compiles a CLI into standalone executables for macOS, Linux, and Windows.
+Users do not need Node.js, Bun, Incur, or a package installation to run the
+executable.
+
+Most of this guide describes TypeScript and JavaScript CLIs, whose executables
+include the Bun runtime. CLIs in [other languages](#other-languages) have the
+same commands, release assets, and installers.
 
 The build computer must have Bun 1.5 or later. Pin the Bun version in release
 automation. This keeps the compiler version the same for all targets.
@@ -63,6 +67,58 @@ pnpm exec incur build ./src/bin.ts \
 ```
 
 If one target fails, Incur fails the command.
+
+To package programs that another computer built, pass their directory with
+`--prebuilt`. Incur looks there for `<name>-<target>`, and compiles only the
+targets that are missing:
+
+```sh
+pnpm exec incur build ./src/bin.ts --installer --prebuilt ./programs
+```
+
+## Other languages
+
+`incur build` detects the language from the entry:
+
+| Language | Entry                                         | Compiler |
+| -------- | --------------------------------------------- | -------- |
+| Blood    | The main function of the CLI, like `app.main` | `blood`  |
+
+```sh
+incur build app.main --version 1.2.3
+```
+
+The default output directory is `dist/binaries` in the project. These languages
+do not have Windows executables yet. Each Linux executable is static, so the
+same program is the glibc and the musl asset.
+
+These compilers cannot embed a version. The program must already report the
+version that you pass with `--version`. Incur runs the program of the build
+computer and fails if it reports another version.
+
+An installer does not require every target. It contains the targets of the
+build, and reports an error on any other computer. A version can have a suffix,
+such as `1.2.3-20261230055553`.
+
+`--aot`, `--no-aot`, and [`Binary.github`](#updates-from-github) apply only to
+TypeScript and JavaScript CLIs.
+
+### Blood
+
+Incur builds with `--release --opt s --lto thin`. The default targets are those of
+the operating system of the build computer, because Blood links macOS programs
+only on macOS. Run `incur build` on each system and join the results with
+`--prebuilt`, or use the [release workflow](#release-workflow-for-other-languages).
+
+Linux builds need `lld` and the development files of musl, such as Debian's
+`musl-dev`, for each architecture. Set `BLOOD_MUSL_SYSROOT` if they are not in the
+default directory. An ARM64 build on x64 also needs the GCC runtime for ARM64.
+[`setup-blood-linux.sh`](../release/scripts/setup-blood-linux.sh) prepares an
+Ubuntu computer.
+
+Blood builds for CPUs with AVX2 by default. Incur sets `BLOOD_CPU=generic`, because
+the asset names promise baseline CPUs. Set `BLOOD_CPU` to override it. macOS
+executables need macOS 15 or later.
 
 ## Ahead-of-time compilation
 
@@ -375,9 +431,94 @@ A composite action cannot set workflow concurrency. If release jobs can overlap,
 set concurrency in the caller workflow. This example runs one binary release at
 a time.
 
+## Release workflow for other languages
+
+One computer cannot always build every executable, so CLIs in
+[other languages](#other-languages) use a reusable workflow instead of the
+action. Copy this workflow to `.github/workflows/release.yml`:
+
+```yaml
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
+    with:
+      entry: app.main
+      language: blood
+      version_file: src/version.blood
+```
+
+Each run reads the version from `version_file`. If the version has no release, the
+workflow builds the CLI and creates the release and its tag. Otherwise, it does
+nothing. The workflow needs no `package.json` in the project.
+
+`version_file` declares a stable version on one line, such as
+`pub const VERSION: str = "1.2.3"` or `version = "1.2.3"`. The program must report the
+version from this file. If the manifest and the source both declare it, name the
+source file.
+
+The workflow:
+
+1. Refuses pull requests, private repositories, and a tag of another commit.
+2. Builds the macOS executables on macOS if the compiler requires it, and the
+   others on Linux.
+3. Creates the `.gz` release assets, `SHA256SUMS`, and `install.sh`.
+4. Installs and runs the program on macOS and Linux, ARM64 and x64, and in Alpine.
+   The installer must also refuse a damaged download.
+5. Creates a draft release, uploads every file, and then publishes it. A visible
+   release is always complete, and an existing release never changes.
+
+Only the last job can write to the repository. It does not run code of the
+project. The release with the highest version becomes the latest release.
+
+These inputs are optional:
+
+- `name`: a different executable and asset name.
+- `publish`: set it to `false` to build and test without a release.
+- `smoke_command`: one safe argument to pass to each tested executable.
+- `tag_prefix`: what precedes the version in the tag. Use `v`, the default, or
+  `<package>@`.
+- `timestamp`: set it to `true` to append the UTC time of the push to the version.
+  Every push is then a release, such as `1.2.3-20261230055553`. The build writes
+  this version to `version_file`.
+
+To release only after another workflow passes, use `workflow_run`. The release
+workflow skips runs that failed or that did not start from a push to the
+repository:
+
+```yaml
+on:
+  workflow_dispatch:
+  workflow_run:
+    branches: [main]
+    types: [completed]
+    workflows: [Verify]
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: wevm/incur/.github/workflows/release-binaries.yml@v1
+    with:
+      entry: app.main
+      language: blood
+      # A manual run only builds and tests.
+      publish: ${{ github.event_name != 'workflow_dispatch' }}
+      tag_prefix: cli@
+      timestamp: true
+      version_file: src/version.blood
+```
+
 ### Unsigned executables
 
-`incur build` and the release action create unsigned executables. Unsigned macOS
+`incur build`, the release action, and the release workflow create unsigned executables. Unsigned macOS
 executables can trigger Gatekeeper warnings. Unsigned Windows executables can
 trigger a SmartScreen warning or an enterprise-policy block. Use a separate
 release process for each operating system that requires signed executables.
@@ -386,10 +527,13 @@ release process for each operating system that requires signed executables.
 
 Standalone executable support does not include:
 
-- Private-repository authentication for `Binary.github` or the release action.
-- Prerelease or named update channels.
+- Private-repository authentication for `Binary.github`, the release action, or the
+  release workflow.
+- Prerelease or named update channels. `Binary.github` ignores versions with a
+  suffix.
 - Packages for Homebrew, Scoop, Winget, or other package managers.
-- GitHub Release publication, retagging, or package version management.
+- GitHub Release publication for TypeScript CLIs, retagging, or package version
+  management.
 - Signing identities, notarization credentials, secret storage, or a signing
   service.
 - Automatic upload from `incur build`.

@@ -1,0 +1,36 @@
+name: 'Incur release setup'
+description: 'Install incur and the compiler of a language. The incur repository is in `incur`, and the project in `source`.'
+
+inputs:
+  language:
+    description: 'Language of the CLI'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up pnpm
+      uses: wevm/actions/vendor/pnpm/action-setup/v6@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac
+      with:
+        package_json_file: incur/package.json
+
+    - name: Set up Node
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: '24'
+
+    - name: Install incur
+      shell: bash
+      run: pnpm --dir incur install --frozen-lockfile --ignore-scripts
+
+    # Installs the version that workspace.blood or package.blood names.
+    - name: Set up Blood
+      if: inputs.language == 'blood'
+      uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+      with:
+        working-directory: source
+
+    - name: Set up static Linux builds
+      if: inputs.language == 'blood' && runner.os == 'Linux'
+      shell: bash
+      run: bash incur/release/scripts/setup-blood-linux.sh

@@ -1,0 +1,37 @@
+namespace frog
+
+/// Jump to a lily pad
+@derive(incur.Commands)
+pub struct Jump {
+    /// Lily pad to reach
+    @incur.Commands(arg: true) pub pad: str
+    /// Jump higher
+    @incur.Commands(alias: "H") pub high: Option<bool>
+}
+
+@derive(incur.Commands)
+pub enum Frog {
+    /// Jump to a lily pad
+    Jump(Jump)
+    /// Sink a lily pad
+    Sink
+}
+
+@derive(incur.Schema)
+pub struct Jumped { pub pad: str, pub height: u32 }
+
+/// The version the program reports.
+pub const VERSION: str = "1.2.3"
+
+pub fn main() -> u8 needs { incur.Host } {
+    let options = incur.Options { version: .Some(VERSION), description: .Some("Jumps between lily pads.") }
+    incur.serve<Frog>(incur.Cli.new("frog", options), { mut c, command => match command {
+        .Jump(jump) => c.ok(Jumped { pad: jump.pad.clone(), height: if jump.high == .Some(true) { 9 } else { 3 } }),
+        .Sink => c.fail(incur.Error {
+            code: "SUNK",
+            message: "The lily pad sank",
+            hint: .Some("Try another one."),
+            exit_code: .Some(3),
+        }),
+    } })
+}

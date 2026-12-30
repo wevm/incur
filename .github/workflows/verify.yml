@@ -236,6 +236,44 @@ jobs:
       - name: Test standalone binaries
         run: pnpm vitest run --project core src/internal/binaryBuild.test.ts src/bun-compile.test.ts
 
+  # Builds the same CLI in every language with `incur build`, and compares the release files, the
+  # installer, and the installed program with the TypeScript reference.
+  conformance:
+    name: Binary Conformance (${{ matrix.language }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [typescript, blood]
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+
+      - name: Set up Bun
+        uses: wevm/actions/vendor/oven-sh/setup-bun/v2.2.0@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac
+        with:
+          bun-version: 1.5.0
+
+      - name: Set up Blood
+        if: matrix.language == 'blood'
+        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          working-directory: langs/blood
+
+      - name: Set up static Linux builds
+        if: matrix.language == 'blood' && runner.os == 'Linux'
+        run: bash release/scripts/setup-blood-linux.sh
+
+      - name: Compare with the TypeScript reference
+        run: >-
+          node --import tsx langs/_binaries/compare.ts ${{ matrix.language }}
+          ${{ runner.os == 'Linux' && '--alpine' || '' }}
+
   # The Linux jobs cannot launch Windows `.cmd` package-manager scripts, so this job runs only the
   # Windows-specific tests of each language against real `.cmd` scripts.
   windows:

@@ -84,6 +84,21 @@ pnpm install
 node --import tsx langs/_differential/run.ts > /tmp/reference.json
 ```
 
+## Binary conformance
+
+[`_binaries/`](./_binaries) holds the same small CLI in each language that `incur build` supports.
+[`_binaries/compare.ts`](./_binaries/compare.ts) builds one of them and the TypeScript reference with
+the real compilers, and compares the asset names, checksums, archives, installer, installed program,
+and build errors:
+
+```sh
+node --import tsx langs/_binaries/compare.ts blood --alpine   # --alpine also runs it in Alpine, with Docker
+```
+
+It needs Bun 1.5 and the compiler of the language on `PATH`. Blood on Linux also needs what
+[`setup-blood-linux.sh`](../release/scripts/setup-blood-linux.sh) installs. CI runs every language on
+Linux and macOS, because each computer can only run its own program.
+
 ## Rust
 
 ```sh

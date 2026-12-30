@@ -328,7 +328,7 @@ describe('build', () => {
     await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
       'base_url="https://github.com/$repository/releases/download/$tag"',
     )
-    await expect(readFile(result.installers!.powershell, 'utf8')).resolves.toContain(
+    await expect(readFile(result.installers!.powershell!, 'utf8')).resolves.toContain(
       '$baseUrl = "https://github.com/$repository/releases/download/$tag"',
     )
     await expect(readFile(result.installers!.shell, 'utf8')).resolves.toContain(
@@ -587,6 +587,37 @@ describe('build', () => {
     ).rejects.toThrow('Failed to build target windows-arm64: compiler failed for windows-arm64')
   })
 
+  test('packages prebuilt programs and compiles the rest', async () => {
+    const prebuilt = join(directory, 'prebuilt')
+    await mkdir(prebuilt)
+    await writeFile(join(prebuilt, 'frog-darwin-arm64'), 'prebuilt')
+    const compiled: (Target | undefined)[] = []
+    const execute: build.Execute = async (_command, args, context) => {
+      if (args[0] === '--version') return
+      compiled.push(context.target)
+      const file = args.find((arg) => arg.startsWith('--outfile='))!.slice('--outfile='.length)
+      await writeFile(file, 'compiled')
+    }
+    const options = { entry, execute, name: 'frog', version: '1.0.0' }
+
+    const result = await build({
+      ...options,
+      prebuilt,
+      targets: ['darwin-arm64', 'linux-arm64-musl'],
+    })
+
+    expect(compiled).toEqual(['linux-arm64-musl'])
+    const contents = await Promise.all(
+      result.artifacts.map(async ({ asset }) =>
+        (await decompress(await readFile(asset))).toString(),
+      ),
+    )
+    expect(contents).toEqual(['prebuilt', 'compiled'])
+    await expect(build({ ...options, prebuilt: join(directory, 'missing') })).rejects.toThrow(
+      'Could not read prebuilt programs',
+    )
+  })
+
   const target = nativeTarget()
   test.runIf(target)(
     'creates and runs a real native Incur CLI',
@@ -657,6 +688,132 @@ export default cli
     },
     60_000,
   )
+})
+
+describe('Blood', () => {
+  const host = 'linux-x64-glibc-baseline'
+  let calls: { args: string[]; cwd: string; env?: Record<string, string> | undefined }[]
+  let reported: string
+
+  const execute: build.Execute = async (command, args, { cwd, env }) => {
+    if (command !== 'blood') return `${reported}\n`
+    calls.push({ args, cwd, env })
+    if (args[0] === 'show' && args[1] === 'app.missing')
+      throw new Error('error: not found: definition `app.missing`')
+    const file = args[args.indexOf('-o') + 1]!
+    if (args[0] === 'build') await writeFile(file, args[args.indexOf('--target') + 1]!)
+    return
+  }
+
+  beforeEach(async () => {
+    calls = []
+    reported = '1.2.3-20261230055553'
+    await writeFile(join(directory, 'workspace.blood'), 'Workspace { members: ["src"] }\n')
+    await mkdir(join(directory, 'src'))
+    await writeFile(join(directory, 'src', 'package.blood'), 'Package { name: "app" }\n')
+    await writeFile(join(directory, 'package.lock'), 'Lock {}\n')
+  })
+
+  test('builds static programs for the operating system of this computer', async () => {
+    const result = await build({
+      cwd: join(directory, 'src'),
+      entry: 'app.main',
+      execute,
+      host,
+      installer: true,
+      repository: 'wevm/app',
+      tag: 'cli@1.2.3-20261230055553',
+      version: '1.2.3-20261230055553',
+    })
+
+    expect(result).toMatchObject({
+      entry: 'app.main',
+      name: 'app',
+      output: join(directory, 'dist', 'binaries'),
+    })
+    expect(result.installers).toEqual({ shell: join(result.output, 'install.sh') })
+    expect(result.artifacts.map(({ asset }) => basename(asset))).toEqual([
+      'app-linux-arm64-glibc.gz',
+      'app-linux-x64-glibc-baseline.gz',
+      'app-linux-arm64-musl.gz',
+      'app-linux-x64-musl-baseline.gz',
+    ])
+    const contents = await Promise.all(
+      result.artifacts.map(({ executable }) => readFile(executable, 'utf8')),
+    )
+    expect(contents).toEqual([
+      'aarch64-unknown-linux-musl',
+      'x86_64-unknown-linux-musl',
+      'aarch64-unknown-linux-musl',
+      'x86_64-unknown-linux-musl',
+    ])
+    expect(calls.map(({ args }) => args.slice(0, 2).join(' ')).slice(0, 4)).toEqual([
+      '--version',
+      'pkg fetch',
+      'show app.main',
+      'build app.main',
+    ])
+    expect(calls.at(-1)).toMatchObject({ cwd: directory, env: { BLOOD_CPU: 'generic' } })
+  })
+
+  test('packages the programs of another computer for every target', async () => {
+    const options = { cwd: directory, entry: 'app.main', execute, version: reported }
+    const mac = await build({ ...options, host: 'darwin-arm64', output: 'mac' })
+    expect(mac.artifacts.map(({ target }) => target)).toEqual(['darwin-arm64', 'darwin-x64'])
+
+    const all = await build({ ...options, host, output: 'all', prebuilt: 'mac' })
+    expect(all.artifacts).toHaveLength(6)
+    expect(await readFile(all.artifacts[1]!.executable, 'utf8')).toBe('macos-x64')
+  })
+
+  test('reports what this computer cannot build', async () => {
+    const options = { cwd: directory, entry: 'app.main', execute, host, version: '1.2.3' } as const
+
+    await expect(build({ ...options, targets: ['darwin-arm64', 'darwin-x64'] })).rejects.toThrow(
+      'Blood only builds for the operating system of this computer (linux-x64-glibc-baseline). Build darwin-arm64, darwin-x64 on their own platform.',
+    )
+    await expect(build({ ...options, host: undefined })).rejects.toThrow(
+      'Blood only builds for the operating system of this computer (unsupported platform).',
+    )
+    await expect(build({ ...options, targets: ['windows-arm64'] })).rejects.toThrow(
+      'Unsupported target: windows-arm64. Supported targets: darwin-arm64, darwin-x64, linux-arm64-glibc',
+    )
+    await expect(build({ ...options, aot: true })).rejects.toThrow('--aot and --no-aot apply only')
+    await expect(build({ ...options, version: undefined })).rejects.toThrow(
+      'Could not resolve a CLI version. Pass --version.',
+    )
+    await expect(build({ ...options, installer: true })).rejects.toThrow(
+      'Could not resolve a public GitHub repository. Pass --repository owner/name.',
+    )
+    expect(calls).toEqual([])
+    await expect(build({ ...options, entry: 'app.missing' })).rejects.toThrow(
+      'Entrypoint does not exist: app.missing',
+    )
+    await expect(build(options)).rejects.toThrow(
+      'The program reports version 1.2.3-20261230055553, expected 1.2.3.',
+    )
+    const missing = vi.fn<build.Execute>().mockRejectedValue(new Error('ENOENT'))
+    await expect(build({ ...options, execute: missing })).rejects.toThrow('Blood is required')
+  })
+
+  test('claims an entry only inside a Blood project', async () => {
+    for (const options of [
+      { cwd: directory, entry: 'cli.missing.ts' },
+      { cwd: tmpdir(), entry: 'app.main' },
+    ])
+      await expect(build({ ...options, execute, version: '1.2.3' })).rejects.toThrow(
+        'Entrypoint does not exist',
+      )
+    await rm(join(directory, 'workspace.blood'))
+    const result = await build({
+      cwd: join(directory, 'src'),
+      entry: 'app.main',
+      execute,
+      host,
+      version: reported,
+    })
+    expect(result.output).toBe(join(directory, 'src', 'dist', 'binaries'))
+  })
 })
 
 function nativeTarget(): Target | undefined {

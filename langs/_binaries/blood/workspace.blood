@@ -1,0 +1,5 @@
+/// The Blood CLI of the binary conformance test, which adds a copy of `langs/blood/incur` here.
+Workspace {
+    members: ["src", "incur"]
+    toolchain: "0.0.26"
+}
