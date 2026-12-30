@@ -108,13 +108,13 @@ priv fn collect(cli: incur.Cli, filter: Filter, config: Option<incur.Value>) -> 
     collect_entries(mut all, cli.name, config, cli.commands, [], [])?
     for tool in all { check_param_headers(cli, tool)? }
     let tools: Vec<Exposed> = []
-    for tool in all {
+    for tool in move all {
         let listed = filter.include.is_empty() || matches_any(filter.include, tool.name)
         if !listed || matches_any(filter.exclude, tool.name) { continue }
         for seen in tools {
             if seen.name == tool.name { fail incur.Error.new("Duplicate MCP tool name: ${tool.name}") }
         }
-        tools.push(tool.clone())
+        tools.push(tool)
     }
     for tool in mut tools {
         let .Some(name) = tool.settings.app else { continue }
@@ -144,9 +144,9 @@ priv fn collect_entries(
         match named.entry {
             // Fetch-backed commands take raw requests, not tool arguments.
             .Alias(_) | .Gateway(_) => {}
-            .Command(command) => add_tool(mut out, root, config, command.get(), path, middleware)?,
+            .Command(command) => add_tool(mut out, root, config, command.view(), path, middleware)?,
             .Group(group) => {
-                let child = group.get()
+                let child = group.view()
                 if child.options.mcp.is_none() { continue }
                 let inner = middleware.to_vec()
                 inner.append_cloned(child.middleware)
@@ -210,7 +210,8 @@ priv const TOKEN_SYMBOLS: [u8; 15] = b"!#$%&'*+-.^_`|~"
 /// naming no input, one that is not an HTTP token, one on an input other than a string, integer or
 /// boolean, or one repeating another ignoring case.
 priv fn check_param_headers(cli: incur.Cli, tool: Exposed) fails { incur.Error } {
-    let headers = tool.settings.headers.clone()
+    let headers = tool.settings.headers
+    if headers.is_empty() { return }
     let prefix = "Invalid MCP header on tool ${tool.name}: "
     let properties = detail_schema(cli.options.globals, tool).get_cloned("properties") ?? .Null
     for i in 0..headers.len() {

@@ -7,9 +7,9 @@ priv fn help_entries(commands: [incur.Named]) -> Vec<incur.help.Entry> {
     for named in commands {
         let description = match named.entry {
             .Alias(_) => continue,
-            .Command(command) => command.get().description,
-            .Group(group) => group.get().options.description,
-            .Gateway(gateway) => gateway.get().description,
+            .Command(command) => command.view().description.clone(),
+            .Group(group) => group.view().options.description.clone(),
+            .Gateway(gateway) => gateway.view().description.clone(),
         }
         out.push(incur.help.Entry { name: named.name.clone(), description })
     }
@@ -161,27 +161,39 @@ priv fn write_schema(mut r: Runner, target: Target) needs { std.sys.Stdio } {
 
 /// Writes the `--llms` or `--llms-full` manifest of the CLI, or of the group or command tokens name.
 priv fn write_manifest(r: Runner, tokens: [str]) needs { std.sys.Stdio } {
-    let cli = r.cli
-    let commands = cli.commands.clone()
-    let root = cli.root_command()
-    let description = cli.options.description.clone()
-    let prefix = ""
-    for token in tokens {
-        let .Some(entry) = lookup(commands, token) else { break }
-        if entry is .Group(boxed) {
-            let group = boxed.get()
-            commands = group.commands.clone()
-            description = group.options.description.clone()
-            root = group.options.root.clone()
-            prefix = incur.join_path(prefix, token)
-        } else {
-            commands = [incur.Named { name: token.clone(), entry }]
-            root = .None
-            break
+    write_manifest_in(r, r.cli.commands, .None, r.cli.options.description, "", tokens)
+}
+
+/// Follows `tokens` down to the group whose manifest to print. `root` is the group's root command.
+priv fn write_manifest_in(
+    r: Runner,
+    commands: [incur.Named],
+    root: Option<incur.Command>,
+    description: Option<str>,
+    prefix: str,
+    tokens: [str],
+) needs { std.sys.Stdio } {
+    if !tokens.is_empty() && lookup(commands, tokens[0]) is .Some(i) {
+        if commands[i].entry is .Group(boxed) {
+            let group = boxed.view()
+            return write_manifest_in(r, group.commands, group.options.root, group.options.description, incur.join_path(prefix, tokens[0]), tokens[1..])
         }
+        let only = incur.Named { name: tokens[0].clone(), entry: commands[i].entry.clone() }
+        return write_entries(r, [only], .None, description, prefix)
     }
+    write_entries(r, commands, root, description, prefix)
+}
+
+priv fn write_entries(
+    r: Runner,
+    commands: [incur.Named],
+    given: Option<incur.Command>,
+    description: Option<str>,
+    prefix: str,
+) needs { std.sys.Stdio } {
+    let cli = r.cli
     // Tokens that name no group leave the CLI's own root command in place.
-    if prefix.is_empty() { root = cli.root_command() }
+    let root = if prefix.is_empty() { cli.root_command() } else { given.clone() }
     let full = r.flags.llms_full
     let format = r.flags.format ?? incur.Format.Md
     if format == .Md {
@@ -209,10 +221,10 @@ priv fn add_entries(mut out: Vec<(str, incur.Value)>, commands: [incur.Named], p
         let path = incur.join_path(prefix, named.name)
         match named.entry {
             .Alias(_) => {}
-            .Command(command) => out.push((path.clone(), manifest_entry(path, command.get(), full))),
-            .Gateway(gateway) => out.push((path.clone(), manifest_entry(path, incur.Command { description: gateway.get().description }, false))),
+            .Command(command) => out.push((path.clone(), manifest_entry(path, command.view(), full))),
+            .Gateway(gateway) => out.push((path.clone(), manifest_entry(path, incur.Command { description: gateway.view().description.clone() }, false))),
             .Group(boxed) => {
-                let group = boxed.get()
+                let group = boxed.view()
                 if group.options.root is .Some(root) { out.push((path.clone(), manifest_entry(path, root, full))) }
                 add_entries(mut out, group.commands, path, full)
             }
@@ -578,11 +590,12 @@ priv fn add_candidate(mut candidates: Vec<incur.completions.Candidate>, value: s
 priv fn completion_node(commands: [incur.Named], root: Option<incur.Command>, description: Option<str>) -> incur.completions.Node {
     let children: Vec<incur.completions.Child> = []
     for named in commands {
-        let node = match lookup(commands, named.name) {
-            .Some(.Command(command)) => incur.completions.Node { description: command.get().description, options: command.get().options },
-            .Some(.Gateway(gateway)) => incur.completions.Node { description: gateway.get().description },
-            .Some(.Group(boxed)) => completion_node(boxed.get().commands, boxed.get().options.root, boxed.get().options.description),
-            _ => continue,
+        let .Some(i) = lookup(commands, named.name) else { continue }
+        let node = match commands[i].entry {
+            .Command(command) => incur.completions.Node { description: command.view().description.clone(), options: command.view().options.clone() },
+            .Gateway(gateway) => incur.completions.Node { description: gateway.view().description.clone() },
+            .Group(boxed) => completion_node(boxed.view().commands, boxed.view().options.root, boxed.view().options.description),
+            .Alias(_) => continue,
         }
         children.push(incur.completions.Child { name: named.name.clone(), node, alias: named.entry is .Alias(_) })
     }

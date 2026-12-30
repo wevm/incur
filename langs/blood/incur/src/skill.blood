@@ -98,12 +98,15 @@ priv fn is_required(schema: incur.Value, name: str) -> bool {
 
 /// Renders the full manifest `--llms-full` prints.
 pub fn generate(name: str, commands: [CommandInfo], groups: [Group]) -> str {
-    let sections: Vec<str> = []
+    let out = ""
     if groups.is_empty() {
-        for command in commands { sections.push(body(name, command, 1)) }
-        return std.text.join(sections, "\n\n")
+        for command in commands {
+            if !out.is_empty() { out.push("\n\n") }
+            push_body(mut out, name, command, 1)
+        }
+        return out
     }
-    sections.push("# $name")
+    out.push("# $name")
     let last: Option<str> = .None
     for command in commands {
         let segment = std.text.split(command.name.clone() ?? "", " ")[0].clone()
@@ -111,12 +114,14 @@ pub fn generate(name: str, commands: [CommandInfo], groups: [Group]) -> str {
             last = .Some(segment.clone())
             if !segment.is_empty() {
                 let description = incur.non_empty(group_description(groups, segment))
-                sections.push(if description is .Some(text) { "## $name $segment\n\n$text" } else { "## $name $segment" })
+                out.push("\n\n## $name $segment")
+                if description is .Some(text) { out.push("\n\n$text") }
             }
         }
-        sections.push(body(name, command, if segment.is_empty() { 2 } else { 3 }))
+        out.push("\n\n")
+        push_body(mut out, name, command, if segment.is_empty() { 2 } else { 3 })
     }
-    std.text.join(sections, "\n\n")
+    out
 }
 
 priv fn group_description(groups: [Group], name: str) -> Option<str> {
@@ -126,88 +131,103 @@ priv fn group_description(groups: [Group], name: str) -> Option<str> {
     .None
 }
 
-/// Renders a command's heading and sections.
-priv fn body(cli: str, command: CommandInfo, level: u64) -> str {
-    let out = "${std.text.repeat("#", level)} ${full_name(cli, command)}"
+/// Appends a command's heading and sections.
+priv fn push_body(mut out: str, cli: str, command: CommandInfo, level: u64) {
+    out.push("${std.text.repeat("#", level)} ${full_name(cli, command)}")
     let sub = "\n\n${std.text.repeat("#", level + 1)}"
     if incur.non_empty(command.description) is .Some(description) { out.push("\n\n$description") }
 
     if command.args is .Some(args) {
         let schema = args.json_schema()
-        let rows: Vec<str> = []
+        out.push("$sub Arguments\n\n| Name | Type | Required | Description |\n|------|------|----------|-------------|")
         for field in args.fields() {
-            rows.push("| `${field.name}` | `${property_type(schema, field.name)}` | ${required_cell(schema, field.name)} | ${field.ty.description.clone() ?? ""} |")
+            out.push("\n| `${field.name}` | `${property_type(schema, field.name)}` | ${required_cell(schema, field.name)} | ")
+            push_description(mut out, field.ty.description)
         }
-        out.push("$sub Arguments\n\n| Name | Type | Required | Description |\n|------|------|----------|-------------|\n${std.text.join(rows, "\n")}")
+        if args.fields().is_empty() { out.push("\n") }
     }
 
     if command.env is .Some(env) {
         let schema = env.json_schema()
-        let rows: Vec<str> = []
-        for field in env.fields() {
-            let cells = "`${property_type(schema, field.name)}` | ${required_cell(schema, field.name)} | ${default_cell(field.ty)}"
-            rows.push("| `${field.name}` | $cells | ${field.ty.description.clone() ?? ""} |")
-        }
         out.push("$sub Environment Variables\n\n| Name | Type | Required | Default | Description |\n")
-        out.push("|------|------|----------|---------|-------------|\n${std.text.join(rows, "\n")}")
+        out.push("|------|------|----------|---------|-------------|")
+        for field in env.fields() {
+            out.push("\n| `${field.name}` | `${property_type(schema, field.name)}` | ${required_cell(schema, field.name)} | ${default_cell(schema, field.name)} | ")
+            push_description(mut out, field.ty.description)
+        }
+        if env.fields().is_empty() { out.push("\n") }
     }
 
     if command.options is .Some(options) {
         let schema = options.json_schema()
-        let rows: Vec<str> = []
+        out.push("$sub Options\n\n| Flag | Type | Default | Description |\n|------|------|---------|-------------|")
         for field in options.fields() {
-            let note = if field.ty.deprecated { "**Deprecated.** " } else { "" }
-            let cells = "`${property_type(schema, field.name)}` | ${default_cell(field.ty)}"
-            rows.push("| `--${field.name}` | $cells | $note${field.ty.description.clone() ?? ""} |")
+            out.push("\n| `--${field.name}` | `${property_type(schema, field.name)}` | ${default_cell(schema, field.name)} | ")
+            if field.ty.deprecated { out.push("**Deprecated.** ") }
+            push_description(mut out, field.ty.description)
         }
-        out.push("$sub Options\n\n| Flag | Type | Default | Description |\n|------|------|---------|-------------|\n${std.text.join(rows, "\n")}")
+        if options.fields().is_empty() { out.push("\n") }
     }
 
     if command.output is .Some(output) {
         let schema = output.json_schema()
-        let rows: Vec<str> = []
-        push_schema_rows(schema, "", mut rows)
-        out.push(if rows.is_empty() {
-            "$sub Output\n\nType: `${type_name(schema)}`"
+        out.push("$sub Output\n\n")
+        if has_rows(schema) {
+            out.push("| Field | Type | Required | Description |\n|-------|------|----------|-------------|")
+            push_schema_rows(mut out, schema, "")
         } else {
-            "$sub Output\n\n| Field | Type | Required | Description |\n|-------|------|----------|-------------|\n${std.text.join(rows, "\n")}"
-        })
+            out.push("Type: `${type_name(schema)}`")
+        }
     }
 
     if !command.examples.is_empty() {
-        let lines: Vec<str> = []
-        for example in command.examples {
-            let comment = if incur.non_empty(example.description) is .Some(text) { "# $text\n" } else { "" }
-            lines.push("$comment$cli ${example.command}")
+        out.push("$sub Examples\n\n```sh")
+        for i in 0..command.examples.len() {
+            let example = command.examples[i]
+            out.push(if i == 0 { "\n" } else { "\n\n" })
+            if incur.non_empty(example.description) is .Some(text) { out.push("# $text\n") }
+            out.push("$cli ${example.command}")
         }
-        out.push("$sub Examples\n\n```sh\n${std.text.join(lines, "\n\n")}\n```")
+        out.push("\n```")
     }
 
     if incur.non_empty(command.hint) is .Some(hint) { out.push("\n\n> $hint") }
-    out
+}
+
+/// Appends the last cell of a table row and closes the row.
+priv fn push_description(mut out: str, description: Option<str>) {
+    if description is .Some(text) { out.push(text) }
+    out.push(" |")
 }
 
 priv fn required_cell(schema: incur.Value, name: str) -> str { if is_required(schema, name) { "yes" } else { "no" } }
 
-/// Returns a field's default as a table cell.
-priv fn default_cell(ty: incur.Type) -> str {
-    let .Some(value) = ty.json_schema().get_view("default") else { return "" }
+/// Returns the default of an object schema's property as a table cell.
+priv fn default_cell(schema: incur.Value, name: str) -> str {
+    let .Some(properties) = schema.get_view("properties") else { return "" }
+    let .Some(property) = properties.get_view(name) else { return "" }
+    let .Some(value) = property.get_view("default") else { return "" }
     let text = incur.json.to_text(value)
     if text.is_empty() { "" } else { "`$text`" }
 }
 
-/// Adds a table row for each property of an object schema, with nested objects and the objects
+/// Whether a schema is an object with properties, which [[push_schema_rows]] renders as rows.
+priv fn has_rows(schema: incur.Value) -> bool {
+    type_name(schema) == "object" && schema.get_view("properties") is .Some(found) && found is .Object(properties) && !properties.entries.is_empty()
+}
+
+/// Appends a table row for each property of an object schema, with nested objects and the objects
 /// in arrays expanded after their own row.
-priv fn push_schema_rows(schema: incur.Value, prefix: str, mut rows: Vec<str>) {
+priv fn push_schema_rows(mut out: str, schema: incur.Value, prefix: str) {
     if type_name(schema) != "object" { return }
     let .Some(found) = schema.get_view("properties") else { return }
     let .Object(properties) = found else { return }
     for entry in properties.entries {
         let name = "$prefix${entry.key}"
         let kind = type_name(entry.value)
-        rows.push("| `$name` | `$kind` | ${required_cell(schema, entry.key)} | ${entry.value.get_str("description") ?? ""} |")
-        push_schema_rows(entry.value, "$name.", mut rows)
-        if kind == "array" && entry.value.get_view("items") is .Some(items) { push_schema_rows(items, "$name[].", mut rows) }
+        out.push("\n| `$name` | `$kind` | ${required_cell(schema, entry.key)} | ${entry.value.get_str("description") ?? ""} |")
+        push_schema_rows(mut out, entry.value, "$name.")
+        if kind == "array" && entry.value.get_view("items") is .Some(items) { push_schema_rows(mut out, items, "$name[].") }
     }
 }
 
@@ -259,9 +279,12 @@ priv fn render_file(dir: str, cli: str, command: str, commands: [CommandInfo], g
     // The binary the commands run, such as `bunx` for `bunx @scope/cli`.
     frontmatter.put_str("requires_bin", if command == cli { cli } else { command[..command.find(" ") ?? command.len()] })
     frontmatter.put_str("command", shown)
-    let bodies: Vec<str> = []
-    for info in commands { bodies.push(body(command, info, 1)) }
-    let content = "---\n${incur.js.trim(incur.yaml.stringify_unfolded(.Object(frontmatter)))}\n---\n\n${std.text.join(bodies, "\n\n---\n\n")}"
+    let content = "---\n${incur.js.trim(incur.yaml.stringify_unfolded(.Object(frontmatter)))}"
+    content.push("\n---\n\n")
+    for i in 0..commands.len() {
+        if i > 0 { content.push("\n\n---\n\n") }
+        push_body(mut content, command, commands[i], 1)
+    }
     File { name, dir: dir.clone(), description, content }
 }
 

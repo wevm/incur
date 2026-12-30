@@ -130,6 +130,10 @@ blood build incur_tests.differential.main --target x86_64-unknown-linux-musl -o 
 cd ../.. && node --import tsx langs/_differential/compare.ts /tmp/blood-cases   # about 4 minutes
 ```
 
+`node scripts/order.ts` rewrites `incur/startup.order`, the functions the wevm fork of Blood places
+first in a binary. Run it on x86-64 Linux, with Valgrind, after a change that adds or renames
+functions a command runs. A stale file only costs startup time.
+
 `incur/` is the library, `tests/` its tests and fixtures, and `examples/` the programs the README
 links.
 
@@ -137,7 +141,8 @@ links.
 
 `bench/ports.ts` builds the npm example of every port in release mode, checks that all of them print
 the same bytes, and reports time to first output, time to exit, CPU time, peak memory, and size. It
-runs on Linux with every port's toolchain on `PATH`; compare numbers only within one run.
+runs on Linux with every port's toolchain on `PATH`, and the first `blood` there decides whether the
+Blood row uses the release or the wevm fork. Compare numbers only within one run.
 
 ```sh
 node --import tsx bench/ports.ts --runs 200

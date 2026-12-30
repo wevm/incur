@@ -36,7 +36,7 @@ pub fn schema_of<T: Schema>() -> Type { Schema.describe<T>() }
     attrs: incur.typed.Attrs,
     uses: [
         incur.Schema, incur.typed.field, incur.typed.default_of, incur.typed.member, incur.typed.set_root, incur.typed.child, incur.typed.mount,
-        incur.typed.enters, incur.typed.rest, incur.Cli,
+        incur.typed.mount_type, incur.typed.enters, incur.typed.rest,
     ],
 )
 pub trait Commands {

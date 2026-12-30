@@ -38,16 +38,14 @@ pub fn run_middleware(cli: Cli, middleware: [fn(mut Context) -> Option<Error>], 
 }
 
 /// Resolves the aliases in the path of a command below the root.
-pub fn Cli.route(cli: Cli, path: str) -> str {
-    let commands = cli.commands.clone()
-    let route = ""
-    for token in path.split(" ") {
-        let .Some(i) = index_of(commands, token) else { break }
-        if commands[i].entry is .Alias(target) { i = index_of(commands, target) ?? i }
-        route = join_path(route, commands[i].name)
-        if commands[i].entry is .Group(group) { commands = group.get().commands.clone() }
-    }
-    route
+pub fn Cli.route(cli: Cli, path: str) -> str { route_in(cli.commands, path.split(" "), "") }
+
+priv fn route_in(commands: [Named], tokens: [str], route: str) -> str {
+    if tokens.is_empty() { return route.clone() }
+    let .Some(i) = index_of(commands, tokens[0]) else { return route.clone() }
+    if commands[i].entry is .Alias(target) { i = index_of(commands, target) ?? i }
+    let below = join_path(route, commands[i].name)
+    if commands[i].entry is .Group(group) { route_in(group.view().commands, tokens[1..], below) } else { route_in(commands, tokens[1..], below) }
 }
 
 priv fn call_handler(command: Command, mut c: Context, run: (mut Context) -> Outcome) -> Outcome needs { std.sys.Random, Fetch } {
@@ -122,8 +120,8 @@ pub fn Cli.load(mut cli: Cli, name: Option<str>) needs { std.sys.Random, Fetch }
 /// Loads generated groups below a CLI.
 priv fn load_children(mut cli: Cli, name: Option<str>, root: bool) needs { std.sys.Random, Fetch } fails { Error } {
     for i in 0..cli.commands.len() {
-        if !(cli.commands[i].entry is .Group(_)) { continue }
         let .Group(boxed) = cli.commands[i].entry else { continue }
+        if !is_generated(boxed.view()) { continue }
         let child = boxed.get()
         let selected = child.source is .Some(.Mcp(_)) && root && name.is_some() && name != .Some(cli.commands[i].name.clone())
         if selected { continue }
@@ -140,6 +138,11 @@ priv fn load_children(mut cli: Cli, name: Option<str>, root: bool) needs { std.s
         load_children(mut child, name, false)?
         cli.commands[i].entry = .Group(Box.new(move child))
     }
+}
+
+/// Whether a CLI or a group below it gets its commands from a document or a server.
+priv fn is_generated(cli: Cli) -> bool {
+    cli.source.is_some() || cli.commands.any({ named => named.entry is .Group(group) && is_generated(group.view()) })
 }
 
 /// The manifest entries of every command, sorted by name, with group descriptions.
@@ -167,14 +170,14 @@ priv fn add_commands(mut out: Manifest, commands: [Named], prefix: str) {
         let path = join_path(prefix, named.name)
         match named.entry {
             .Alias(_) => {}
-            .Command(command) => out.commands.push(command_info(.Some(path), command.get())),
+            .Command(command) => out.commands.push(command_info(.Some(path), command.view())),
             .Gateway(gateway) => out.commands.push(incur.skill.CommandInfo {
                 name: .Some(path),
                 description: gateway.view().description.clone(),
                 hint: .Some("Fetch gateway. Pass path segments and curl-style flags (-X, -H, -d, --key value)."),
             }),
             .Group(group) => {
-                let child = group.get()
+                let child = group.view()
                 if child.options.description is .Some(description) {
                     out.groups.push(incur.skill.Group { name: path.clone(), description: description.clone() })
                 }

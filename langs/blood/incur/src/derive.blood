@@ -150,10 +150,18 @@ pub fn child(meta: CommandMeta) -> incur.Cli {
     })
 }
 
+/// Declares a variant's payload `T` on a CLI of its own and mounts it. As a function of its own, it
+/// keeps one such CLI on the stack at a time.
+pub fn mount_type<T: incur.Commands>(mut cli: incur.Cli, meta: CommandMeta) {
+    let sub = child(meta)
+    incur.Commands.declare<T>(mut sub)
+    mount(mut cli, sub, meta)
+}
+
 /// Mounts a variant's commands. A variant without a payload declared none and becomes a command.
 pub fn mount(mut cli: incur.Cli, move sub: incur.Cli, meta: CommandMeta) {
     if sub.commands.is_empty() {
-        let root = if sub.options.root is .Some(root) { root.clone() } else { incur.Command {} }
+        let root = move sub.options.root ?? incur.Command {}
         if meta.destructive { root.destructive = true }
         if !meta.hint.is_empty() { root.hint = .Some(meta.hint.clone()) }
         sub.options.root = .Some(root)
@@ -417,12 +425,7 @@ pub fn derive_commands(s: std.meta.Schema) -> std.meta.DerivePlan {
                         mounts.push(quote { incur.typed.mount(mut $cli, incur.typed.child($meta), $meta) })
                     } else {
                         let ty = v.fields[0].ty
-                        let sub = std.meta.local(mut b, "sub")
-                        let declare = std.meta.trait_call_typed(mut b, commands, "declare", [ty], [std.meta.inout_arg(sub)])
-                        let mount = quote { { $declare; incur.typed.mount(mut $cli, $sub, $meta) } }
-                        let sub_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "incur.Cli")?)
-                        let made = quote { incur.typed.child($meta) }
-                        mounts.push(std.meta.let_expr(mut b, "sub", sub_ty, made, mount))
+                        mounts.push(quote { incur.typed.mount_type::<$ty>(mut $cli, $meta) })
                         let below = quote { incur.typed.rest($path) }
                         let payload = std.meta.trait_call_typed(mut b, commands, "read", [ty], [std.meta.read_arg(c), std.meta.read_arg(below)])
                         built = std.meta.positional_variant(mut b, target, variant, [std.meta.FieldInit { name: "0", value: payload }])
