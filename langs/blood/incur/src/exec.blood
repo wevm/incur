@@ -12,7 +12,7 @@ pub enum Input {
 }
 
 /// Parses input, runs CLI, group and command middleware, and calls the handler: `run`, unless the
-/// command stores its own. The caller fills `c` with what it knows (`agent`, `command`,
+/// command stores its own. The caller fills `c` with what it knows (`agent`, `command`, `route`,
 /// `display_name`, `format`, `format_explicit`, `globals`, `request`, `elicitation`, `live`).
 pub fn execute(cli: Cli, command: Command, middleware: [fn(mut Context) -> Option<Error>], input: Input, mut c: Context, run: (mut Context) -> Outcome) -> Outcome needs { std.sys.Env, std.sys.Random, Fetch } {
     try {
@@ -32,14 +32,13 @@ pub fn run_middleware(cli: Cli, middleware: [fn(mut Context) -> Option<Error>], 
     c.name = cli.name.clone()
     c.version = cli.options.version.clone()
     c.vars = cli.options.vars.clone()
-    c.route = cli.route(c.command)
     c.env = incur.parser.parse_env(cli.options.env)?
     for step in cli.middleware { stop_on_error(step(mut c))? }
     for step in middleware { stop_on_error(step(mut c))? }
 }
 
-/// Resolves the aliases in a command path. The root command's route is empty.
-priv fn Cli.route(cli: Cli, path: str) -> str {
+/// Resolves the aliases in the path of a command below the root.
+pub fn Cli.route(cli: Cli, path: str) -> str {
     let commands = cli.commands.clone()
     let route = ""
     for token in path.split(" ") {
@@ -111,9 +110,10 @@ priv fn validate_input(ty: Option<Type>, value: Value) -> Value fails { Error } 
 /// groups mounted directly on this CLI load only when `name` names them or is `.None`.
 pub fn Cli.load(mut cli: Cli, name: Option<str>) needs { std.sys.Random, Fetch } fails { Error } {
     if !cli.loaded && cli.options.openapi.is_some() && cli.options.fetch.is_some() {
-        cli.loaded = true
         if cli.options.openapi.clone() is .Some(spec) && cli.options.fetch.clone() is .Some(source) {
             incur.openapi.generate(mut cli, spec, source, .None, cli.options.openapi_config.clone())?
+            // After a failure, a server tries again with its next request.
+            cli.loaded = true
         }
     }
     load_children(mut cli, name, true)?

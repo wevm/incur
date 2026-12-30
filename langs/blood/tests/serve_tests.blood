@@ -20,21 +20,32 @@ pub struct Count {
 }
 
 @derive(incur.Commands)
-pub enum Tools { Count(Count), Status }
+pub struct Pick { @incur.Commands(arg: true) pub nth: Option<u32> }
+
+@derive(incur.Commands)
+pub enum Nested { First, Second }
+
+@derive(incur.Commands)
+pub enum Tools { Count(Count), Pick(Pick), Nested(Nested), Status }
 
 priv struct Served { out: str, exit: u8 }
 
-/// Serves `Tools` with arguments, and returns what it wrote before and after `count` finished.
-priv fn serve(argv: Vec<str>) -> Served fails { std.Malformed } {
+/// Serves `Tools` with arguments and standard input, and returns what it wrote. `count` ends with
+/// what was written before it finished.
+priv fn serve(argv: Vec<str>, input: str = "") -> Served fails { std.Malformed } {
     provide {
         Arguments(argv), std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None,
     } {
+        std.sys.Stdio.Capture.feed_text(input)
         let exit = incur.serve<Tools>(incur.Cli.new("tools"), { mut c, command => match command {
             .Count(count) => {
                 for i in 1..=count.to { c.emit(i) }
                 c.emit(std.sys.Stdio.Capture.stdout_text() ?? "")
                 if count.fail { c.error("STOPPED", "stopped early") } else { incur.Outcome.none() }
             }
+            .Pick(pick) => c.ok(pick.nth ?? 0),
+            .Nested(.First) => c.ok("first"),
+            .Nested(.Second) => c.ok("second"),
             .Status => c.ok("fine"),
         } })
         Served { out: std.sys.Stdio.Capture.stdout_text()?, exit }
@@ -71,5 +82,52 @@ test "configure changes a nested command and refuses unknown ones" {
     assert hints == [.Some("Counts slowly.")]
     for path in ["", "tools", "tools nope", "tools count more", "nope"] {
         assert (try cli.configure(path, { mut command => command.hint = .None })).is_err()
+    }
+}
+
+test "an MCP call reads into the command it names" {
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call_write_tool\",\"arguments\":{\"name\":\"nested_first\"}}}\n"
+    let served = serve(["--mcp"], call)?
+    assert served.out.contains("\"text\":\"\\\"first\\\"\"")
+}
+
+test "an optional positional number is read from its argument" {
+    assert serve(["pick", "42"])?.out == "42\n"
+    assert serve(["pick"])?.out == "0\n"
+}
+
+test "a root command keeps its empty route beside a command with the CLI's name" {
+    let cli = incur.Cli.new("app", incur.Options { root: .Some(incur.Command {}) })
+    cli.command("app", incur.Command {})
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None } {
+        for case in [(Vec.new<str>(), "root\n"), (["app"].to_vec(), "app\n")] {
+            std.sys.Stdio.Capture.clear_stdout()
+            cli.clone().serve_with(incur.cli.Invocation { argv: case.0.clone() }, { mut c => c.ok(if c.route.is_empty() { "root" } else { c.route.clone() }) })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+/// Fails its first request and then answers with an OpenAPI document.
+priv layer Flaky: incur.Fetch {
+    let sent: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn send(request: incur.http.Request) -> incur.http.Response fails { incur.FetchFailed } {
+        let n = std.sync.Mutex.with<u64, u64>(sent, |mut n: u64| -> u64 { n += 1; n })
+        if n == 1 { fail incur.FetchFailed {} }
+        if request.url.ends_with("/openapi.json") {
+            return incur.http.Response.text("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"get\":{\"operationId\":\"listPets\",\"responses\":{}}}}}")
+        }
+        incur.http.Response.text("[]", 200, .Some("application/json"))
+    }
+}
+
+test "a server loads its OpenAPI document again after a failure" {
+    let server = incur.Server.new(incur.Cli.new("app", incur.Options {
+        fetch: .Some(.Hosted(incur.fetch.Hosted { url: "https://api.example.com" })), openapi: .Some(.Url("https://api.example.com/openapi.json")),
+    }))
+    provide { Flaky, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let request = incur.http.Request { url: "http://localhost/openapi.json" }
+        assert !server.handle(request, { _ => incur.Outcome.none() }).body.contains("listPets")
+        assert server.handle(request, { _ => incur.Outcome.none() }).body.contains("listPets")
     }
 }

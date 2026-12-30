@@ -202,6 +202,7 @@ priv fn run_target(mut r: Runner, target: Resolved, run: (mut incur.Context) -> 
     let c = incur.Context {
         agent: !r.human,
         command: target.path.clone(),
+        route: if target.depth == 0 { "" } else { r.cli.route(target.path) },
         display_name: r.display_name.clone(),
         format: output.format,
         format_explicit: r.flags.format.is_some(),

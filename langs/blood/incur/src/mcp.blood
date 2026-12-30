@@ -53,6 +53,8 @@ priv fn name_input() -> incur.Type {
 /// A command exposed as a tool.
 priv struct Exposed {
     name: str
+    /// The command path, which a custom tool name does not show.
+    path: str
     description: Option<str>
     command: incur.Command
     /// Middleware of the groups around the command.
@@ -172,6 +174,7 @@ priv fn add_tool(
     let output = if command.output is .Some(ty) { ty.json_schema() } else { incur.Value.Null }
     out.push(Exposed {
         name: settings.name.clone() ?? std.text.join(path, "_"),
+        path: std.text.join(path, " "),
         description: if settings.description.is_some() { settings.description.clone() } else { command.description.clone() },
         command,
         middleware: middleware.to_vec(),
@@ -639,6 +642,7 @@ priv fn Connection.call_tool(
     let c = incur.Context {
         agent: true,
         command: tool.name.clone(),
+        route: tool.path.clone(),
         display_name: s.name.clone(),
         format: .Json,
         format_explicit: true,

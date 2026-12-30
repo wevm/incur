@@ -45,6 +45,8 @@ pub struct FieldMeta {
     pub max: Option<i64> = .None
     pub count: bool = false
     pub coerce: bool = false
+    /// Whether the command line passes the value as text, which numbers convert.
+    pub positional: bool = false
     pub deprecated: bool = false
 }
 
@@ -85,7 +87,7 @@ pub fn field(meta: FieldMeta, move ty: incur.Type, move default: Option<incur.Va
         ty.count = true
         if ty.default.is_none() { ty.default = .Some(.Int(0)) }
     }
-    if meta.coerce { ty.coerce = true }
+    if meta.coerce || meta.positional && (ty.kind is .Integer(_) || ty.kind is .Number(_)) { ty.coerce = true }
     if meta.min.is_some() || meta.max.is_some() {
         ty = ty.with_bounds(incur.Bounds {
             min: if meta.min is .Some(n) { .Some(n.to_f64()) } else { .None },
@@ -232,9 +234,9 @@ priv fn field_expr(mut b: std.meta.Builder, schema: std.meta.Def, f: std.meta.Fi
     }
     let (min, max) = (int_attr(mut b, f, "min")?, int_attr(mut b, f, "max")?)
     let (count, deprecated, doc) = (std.meta.attr_bool(f.attrs, "count")?, std.meta.attr_bool(f.attrs, "deprecated")?, f.doc.trim())
-    // The command line passes positional numbers as strings.
-    let number = b.types[f.ty.id] is std.meta.TyNode.Scalar { .. }
-    let coerce = if std.meta.has_attr(f.attrs, "coerce")? { std.meta.attr_bool(f.attrs, "coerce")? } else { positional && number }
+    let coerce = std.meta.attr_bool(f.attrs, "coerce")?
+    // An explicit `coerce: false` keeps the text.
+    let as_text = positional && !std.meta.has_attr(f.attrs, "coerce")?
     let ty = std.meta.trait_call_typed(mut b, schema, "describe", [f.ty], [])
     let default = if f.default is .Required { quote { incur.typed.no_default() } } else {
         let read = std.meta.field_expr(mut b, sample, f.name)
@@ -243,7 +245,7 @@ priv fn field_expr(mut b: std.meta.Builder, schema: std.meta.Def, f: std.meta.Fi
     }
     quote {
         incur.typed.field(incur.typed.FieldMeta {
-            name: $name, doc: $doc, alias: $alias, min: $min, max: $max, count: $count, coerce: $coerce, deprecated: $deprecated,
+            name: $name, doc: $doc, alias: $alias, min: $min, max: $max, count: $count, coerce: $coerce, positional: $as_text, deprecated: $deprecated,
         }, $ty, $default)
     }
 }

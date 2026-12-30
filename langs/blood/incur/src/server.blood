@@ -110,7 +110,7 @@ priv fn HttpCall.resolve(
     run: (mut Context) -> Outcome,
 ) -> incur.http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, Fetch } {
     if parts.is_empty() {
-        if call.cli.options.root is .Some(root) { return call.execute(root, [], call.cli.name, [], options, run) }
+        if call.cli.options.root is .Some(root) { return call.execute(root, [], call.cli.name, "", [], options, run) }
         return call.not_found("No root command defined.", "/")
     }
     let commands = call.cli.commands.clone()
@@ -128,7 +128,7 @@ priv fn HttpCall.resolve(
         index += 1
         let path = std.text.join(parts[..index].to_vec(), " ")
         match entry {
-            .Some(.Command(command)) => return call.execute(command.get(), middleware, path, parts[index..].to_vec(), options, run),
+            .Some(.Command(command)) => return call.execute(command.get(), middleware, path, call.cli.route(path), parts[index..].to_vec(), options, run),
             .Some(.Gateway(gateway)) => {
                 return try { incur.fetch.send(gateway.get().fetch, call.request.to_owned())? } catch {
                     FetchFailed {} => call.envelope(false, .Some(Error.new("fetch failed").to_value()), "", .None, 500)
@@ -138,13 +138,13 @@ priv fn HttpCall.resolve(
                 let child = group.get()
                 middleware.append_cloned(child.middleware)
                 if index == parts.len() {
-                    if child.options.root is .Some(root) { return call.execute(root, middleware, path, [], options, run) }
+                    if child.options.root is .Some(root) { return call.execute(root, middleware, path, call.cli.route(path), [], options, run) }
                     return call.not_found("'$path' is a command group. Specify a subcommand.", path)
                 }
                 // A segment that resembles no subcommand is an argument of the group's root command.
                 if child.options.root is .Some(root) && index_of(child.commands, parts[index]).is_none() {
                     if incur.cli.suggest(parts[index], [named.name.clone() for named in child.commands]).is_none() {
-                        return call.execute(root, middleware, path, parts[index..].to_vec(), options, run)
+                        return call.execute(root, middleware, path, call.cli.route(path), parts[index..].to_vec(), options, run)
                     }
                 }
                 commands = child.commands.clone()
@@ -167,6 +167,7 @@ priv fn HttpCall.execute(
     command: Command,
     middleware: Vec<fn(mut Context) -> Option<Error>>,
     path: str,
+    route: str,
     tokens: Vec<str>,
     given: Value,
     run: (mut Context) -> Outcome,
@@ -192,6 +193,7 @@ priv fn HttpCall.execute(
     let c = Context {
         agent: true,
         command: path.clone(),
+        route: route.clone(),
         display_name: call.cli.name.clone(),
         format: .Json,
         format_explicit: true,
