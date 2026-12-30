@@ -166,3 +166,52 @@ test "an OpenAPI body is checked against additionalProperties" {
         }
     }
 }
+
+test "a null result stays apart from no result" {
+    let cli = incur.Cli.new("app")
+    cli.command("null", incur.Command {})
+    cli.command("none", incur.Command {})
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for case in [("null", "{\"ok\":true,\"data\":null,\"meta\""), ("none", "{\"ok\":true,\"meta\"")] {
+            let request = incur.http.Request { url: "http://localhost/${case.0}" }
+            assert server.handle(request, { mut c => if c.route == "null" { c.ok(incur.Value.Null) } else { incur.Outcome.none() } }).body.starts_with(case.1)
+        }
+    }
+}
+
+test "coerced numbers read arrays through their string form" {
+    let cli = incur.Cli.new("app")
+    cli.command("n", incur.Command { options: .Some(incur.Type.object([incur.Field { name: "n", ty: incur.Type.number().with_coerce() }])) })
+    let server = incur.Server.new(cli)
+    provide { incur.Fetch.None, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for case in [("[]", "\"n\":0"), ("[null]", "\"n\":0"), ("[[null]]", "\"n\":0"), ("[\" 7 \"]", "\"n\":7"), ("[1,2]", "received NaN"), ("[true]", "received NaN")] {
+            let headers = incur.http.Headers.from_pairs([("content-type", "application/json")])
+            let request = incur.http.Request { method: "POST", url: "http://localhost/n", headers, body: .Some("{\"n\":${case.0}}") }
+            assert server.handle(request, { mut c => c.ok(c.options.clone()) }).body.contains(case.1)
+        }
+    }
+}
+
+test "completion lists the commands and options of an OpenAPI group" {
+    let cli = incur.Cli.new("app")
+    cli.gateway("api", incur.Gateway { fetch: .Local(echo), openapi: .Some(.Json("{\"openapi\":\"3.0.0\",\"paths\":{\"/pets\":{\"get\":{\"operationId\":\"listPets\",\"parameters\":[{\"name\":\"limit\",\"in\":\"query\",\"schema\":{\"type\":\"number\"}}],\"responses\":{}}}}}")) })
+    for case in [(["--", "app", "api", "li"].to_vec(), "listPets"), (["--", "app", "api", "listPets", "--li"].to_vec(), "--limit")] {
+        provide {
+            Completing, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, incur.Fetch.None, incur.Updater.None,
+        } {
+            cli.clone().serve_with(incur.cli.Invocation { argv: case.0.clone() }, { _ => incur.Outcome.none() })
+            assert std.sys.Stdio.Capture.stdout_text()? == case.1
+        }
+    }
+}
+
+/// The environment of a bash completion request.
+priv layer Completing: std.sys.Env {
+    fn var(name: str) -> Option<str> { if name == "COMPLETE" { .Some("bash") } else { .None } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}

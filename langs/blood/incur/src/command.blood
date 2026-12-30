@@ -118,8 +118,7 @@ pub struct LiveStream {
 
 /// Returns data as a successful outcome.
 pub fn Context.ok<T: Schema>(c: Context, data: T) -> Outcome {
-    let value = incur.json.normalize(Schema.encode(data))
-    .Data { value: if value is .Null { .None } else { .Some(value) }, cta: .None }
+    .Data { value: .Some(incur.json.normalize(Schema.encode(data))), cta: .None }
 }
 
 /// Returns a failure with a machine-readable code.

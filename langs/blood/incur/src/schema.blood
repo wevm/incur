@@ -720,7 +720,7 @@ priv fn coerced(ty: Type, value: Value) -> Value {
         .Str(text) => .Float(incur.js.to_number(text)),
         .Int(_) | .BigInt(_) | .Float(_) => value.clone(),
         // An array converts through its string form.
-        .Array(items) => if items.is_empty() { .Int(0) } else { .Float(if items.len() == 1 { incur.js.to_number(incur.json.to_text(items[0])) } else { std.f64.NAN }) },
+        .Array(_) => .Float(incur.js.to_number(incur.json.to_text(value))),
         .Object(_) => .Float(std.f64.NAN),
     }
 }

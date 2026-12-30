@@ -510,8 +510,8 @@ priv fn add_mcp(mut r: Runner, rest: [str]) needs { incur.Host } fails { incur.E
 }
 
 /// Answers a shell's completion request. `argv` holds the words of the command line after `--`.
-priv fn complete(r: Runner, shell_name: str, argv: [str]) needs { std.sys.Env, std.sys.Stdio } {
-    let cli = r.cli
+priv fn complete(r: Runner, shell_name: str, argv: [str]) needs { incur.Host } {
+    let cli = r.cli.clone()
     let .Some(shell) = incur.completions.Shell.from_name(shell_name) else { return }
     let words = for i in 0..argv.len() { if argv[i] == "--" { break argv[i + 1..].to_vec() } } else { argv.to_vec() }
     if words.is_empty() { return write(completion_scripts(cli, shell)) }
@@ -522,6 +522,9 @@ priv fn complete(r: Runner, shell_name: str, argv: [str]) needs { std.sys.Env, s
     let before = words_before(cli, words, cut_at, index)
     let input = before.clone() ?? words[..cut_at].to_vec()
     let at = input.len()
+    // Groups named before the cursor load so their commands complete. A source that fails to load
+    // completes nothing.
+    for word in input { try { cli.load(.Some(word.clone()))? } catch { incur.Error { .. } => return } }
     input.append_cloned(words[cut_at..].to_vec())
     let candidates = incur.completions.complete(completion_node(cli.commands, cli.root_command(), .None), input, at, cli.options.globals)
     let current = if incur.js.element(words.len(), index) is .Some(i) { words[i].clone() } else { "" }
