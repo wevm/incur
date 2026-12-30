@@ -592,13 +592,18 @@ export function hostTarget(): Target | undefined {
   return arch === 'arm64' ? `linux-arm64-${libc}` : `linux-x64-${libc}-baseline`
 }
 
-/** Returns whether this Linux computer uses the musl dynamic loader. */
+/**
+ * Returns whether this Linux computer uses musl. glibc distributions can install musl's loader next
+ * to their own, so the C library this process runs on decides.
+ */
 function isMusl(): boolean {
   try {
-    return fs.readdirSync('/lib').some((file) => file.startsWith('ld-musl-'))
+    if (!fs.readdirSync('/lib').some((file) => file.startsWith('ld-musl-'))) return false
   } catch {
     return false
   }
+  const { header } = process.report.getReport() as { header: { glibcVersionRuntime?: string } }
+  return !header.glibcVersionRuntime
 }
 
 async function assertFile(file: string, target: Target): Promise<void> {
