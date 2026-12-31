@@ -1,5 +1,18 @@
 # incur
 
+## 0.14.0
+
+### Minor Changes
+
+- f201a41: Added `.blood-release` to the `wevm/incur/release` action, which names the release of a Blood fork to build with, such as `wevm/blood@dev-wevm-5891e78d5600`.
+- bb8d0a3: Added Blood, Python, Rust, and Zig CLIs to `incur build`: `incur build app.main` (Blood) and `incur build .` (the others) create the same release assets, checksums, and installer as for a TypeScript CLI, and `wevm/incur/release@v1` builds, tests, and releases them on GitHub.
+
+### Patch Changes
+
+- f201a41: Fixed `incur build` for Blood CLIs that Zig links for Linux with the wevm fork of Blood. The build failed on a linker option of `startup.order`.
+- a3228cc: Moved the Blood port to Blood 0.0.28. Blood CLIs that use incur now need that compiler, and a copy of `examples/network.blood` also needs the `tls` dependency.
+- a3228cc: Fixed Blood CLIs for Intel Macs that `incur build` links on Linux, some of which crashed at startup.
+
 ## 0.13.1
 
 ### Patch Changes

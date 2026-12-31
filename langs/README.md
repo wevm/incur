@@ -77,7 +77,7 @@ $ greet world
 Requires Zig 0.17.1.
 
 ```sh
-zig fetch --save https://github.com/wevm/incur/releases/download/incur@0.13.1/incur-zig-0.13.1.tar.gz
+zig fetch --save https://github.com/wevm/incur/releases/download/incur@0.14.0/incur-zig-0.14.0.tar.gz
 ```
 
 ```zig
@@ -123,7 +123,7 @@ $ greet world
 Requires Blood 0.0.28.
 
 ```sh
-blood pkg add https://github.com/wevm/incur --tag incur@0.13.1 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
+blood pkg add https://github.com/wevm/incur --tag incur@0.14.0 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
 ```
 
 ### Usage
