@@ -1428,7 +1428,7 @@ See the [Zig README](langs/zig/README.md) for more.
 
 #### Blood
 
-Requires [Blood](https://blood-lang.org) 0.0.28.
+Requires [Blood](https://blood-lang.org) 0.0.29.
 
 ```sh
 v=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/wevm/incur/releases/latest | sed 's|.*/incur@||')

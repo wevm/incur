@@ -36,7 +36,7 @@
 
 ## Install
 
-Requires Blood 0.0.28. Blood is pre-alpha, so each incur release supports one compiler version.
+Requires Blood 0.0.29. Blood is pre-alpha, so each incur release supports one compiler version.
 
 ```sh
 blood pkg add https://github.com/wevm/incur --tag incur@0.14.0 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
