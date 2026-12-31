@@ -39,7 +39,7 @@
 Requires Blood 0.0.29. Blood is pre-alpha, so each incur release supports one compiler version.
 
 ```sh
-blood pkg add https://github.com/wevm/incur --tag incur@0.14.0 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
+blood pkg add https://github.com/wevm/incur --tag incur@0.14.1 --path langs/blood/incur --caps=.Clock --caps=.Env --caps=.Fs --caps=.Process --caps=.Random --caps=.Stdio
 ```
 
 The `--caps` flags grant incur the host access that Blood denies to downloaded packages by default. The network is not among them.
