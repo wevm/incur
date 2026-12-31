@@ -1,7 +1,7 @@
 /// CLIs for agents and humans: the Blood port of the `incur` npm package.
 Package {
     name: "incur"
-    version: "0.14.0"
+    version: "0.14.1"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     deps: [Dep { name: "regex", source: .Blood }]
