@@ -1401,6 +1401,10 @@ fn askNote(c: *Context(.{})) !Outcome {
     return c.ok(try answerValue(c.allocator, try c.elicit(NoteInput, "Any notes?")));
 }
 
+fn askMeta(c: *Context(.{})) !Outcome {
+    return c.ok(.{ .meta = c.meta });
+}
+
 fn askWatch(c: *Context(.{})) !Outcome {
     const a = c.allocator;
     var start: incur.ObjectBuilder = .{};
@@ -1430,6 +1434,7 @@ fn ask(gpa: Allocator) !*incur.Cli {
     try cli.command("fallback", .{ .description = "Ask by URL when the form fails", .run = incur.handler(askFallback) });
     try cli.command("note", .{ .description = "Ask for optional input", .run = incur.handler(askNote) });
     try cli.command("typed", .{ .description = "Ask with an output schema", .output = incur.schema(NameOutput), .run = incur.handler(askTyped) });
+    try cli.command("meta", .{ .description = "Read the request's `_meta`", .run = incur.handler(askMeta) });
     try cli.command("watch", .{ .description = "Ask while streaming", .run = incur.handler(askWatch) });
     return cli;
 }

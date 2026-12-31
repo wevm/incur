@@ -58,6 +58,8 @@ export type Context<
   formatExplicit: boolean
   /** Parsed global options from the CLI-level globals schema. */
   globals: InferGlobals<globals>
+  /** The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's own `io.modelcontextprotocol/*` envelope keys; undefined elsewhere. */
+  meta?: Record<string, unknown> | undefined
   /** The CLI name. */
   name: string
   /** The inbound HTTP request when invoked via HTTP or HTTP MCP; undefined for CLI/stdio invocations. */

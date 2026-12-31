@@ -55,6 +55,7 @@ export async function execute(command: any, options: execute.Options): Promise<e
     envSource = process.env,
     env: envSchema,
     globals = {},
+    meta,
     vars: varsSchema,
     middlewares = [],
     request,
@@ -120,6 +121,7 @@ export async function execute(command: any, options: execute.Options): Promise<e
       format,
       formatExplicit,
       globals,
+      meta,
       name,
       ok: okFn,
       options: parsedOptions,
@@ -185,6 +187,7 @@ export async function execute(command: any, options: execute.Options): Promise<e
         format: format as any,
         formatExplicit,
         globals,
+        meta,
         name,
         request,
         set(key: string, value: unknown) {
@@ -417,6 +420,8 @@ export declare namespace execute {
     globals?: Record<string, unknown> | undefined
     /** Raw parsed options (from query params, JSON body, or MCP params). For CLI, pass `{}`. */
     inputOptions: Record<string, unknown>
+    /** The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's own `io.modelcontextprotocol/*` envelope keys; undefined elsewhere. */
+    meta?: Record<string, unknown> | undefined
     /** Middleware handlers (root + group + command, already collected). */
     middlewares?: MiddlewareHandler[] | undefined
     /** The CLI name. */

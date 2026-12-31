@@ -1007,6 +1007,48 @@ fn validates_progressive_mcp_calls() {
     "#);
 }
 
+/// A command run for an MCP tool call reads the request's `_meta`; other runs have none.
+#[test]
+fn passes_mcp_request_meta_to_commands() {
+    let cli = Cli::new("cat")
+        .update(false)
+        .sync(false)
+        .mcp(Mcp::new().discovery(Discovery::Direct))
+        .middleware(|mut c, next| {
+            c.set(c.meta.is_some());
+            next.run(c)
+        })
+        .command(
+            "who",
+            Command::new().run(|c: Context| {
+                incur::ok(json!({
+                    "call": c.meta.as_ref().and_then(|meta| meta.get("callId")),
+                    "middleware": c.var::<bool>(),
+                }))
+            }),
+        );
+    let lines = [
+        INITIALIZE,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{},"_meta":{"callId":"c1"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"who","arguments":{},"_meta":"c1"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"who","arguments":{}}}"#,
+    ];
+    let output = run(&cli, &["--mcp"], &[], &lines, false).1;
+    let texts = output
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            reply["result"]["content"][0]["text"].clone()
+        })
+        .collect::<Vec<_>>();
+    let none = r#"{"call":null,"middleware":false}"#;
+    assert_eq!(texts, [r#"{"call":"c1","middleware":true}"#, none, none]);
+    let direct = run(&cli, &["who", "--json"], &[], &[], false).1;
+    let direct: Value = serde_json::from_str(&direct).unwrap();
+    assert_eq!(direct["call"], Value::Null);
+}
+
 #[derive(Deserialize, Schema)]
 struct Pair {
     /// Key

@@ -57,6 +57,21 @@ fn metaOf(params: Value) ?Value {
     return if (meta == .object) meta else null;
 }
 
+/// The `_meta` commands receive, as the SDK hands it to tools: without the reserved envelope
+/// keys, with `progressToken` first, and null when it held only reserved keys.
+pub fn commandMeta(a: Allocator, params: Value) Allocator.Error!?Value {
+    const meta = metaOf(params) orelse return null;
+    if (meta.object.len == 0) return meta;
+    var out: json.ObjectBuilder = .{};
+    if (meta.get("progressToken")) |token| try out.put(a, "progressToken", token);
+    entries: for (meta.object) |entry| {
+        for (reserved) |key| if (std.mem.eql(u8, entry.key, key)) continue :entries;
+        try out.put(a, entry.key, entry.value);
+    }
+    const kept = out.finish();
+    return if (kept.object.len > 0) kept else null;
+}
+
 /// Whether params name a protocol version in `_meta`.
 pub fn hasClaim(params: Value) bool {
     const meta = metaOf(params) orelse return false;

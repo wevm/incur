@@ -579,7 +579,7 @@ async function runTool(
     elicit?: Command.execute.Options['elicit']
     extra?: {
       mcpReq?: {
-        _meta?: { progressToken?: string | number }
+        _meta?: { [key: string]: unknown; progressToken?: string | number }
         envelope?: Record<string, unknown> | undefined
         inputResponses?: Record<string, unknown> | undefined
         requestState?: (() => unknown) | undefined
@@ -642,6 +642,7 @@ async function runTool(
     formatExplicit: true,
     globals,
     inputOptions,
+    meta: options.extra?.mcpReq?._meta,
     middlewares: allMiddleware,
     name: options.name ?? tool.name,
     parseMode: 'flat',

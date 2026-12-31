@@ -118,6 +118,34 @@ describe('Mcp', () => {
     expect(res.result.capabilities.tools).toBeDefined()
   })
 
+  test('commands and middleware read the request _meta without its envelope keys', async () => {
+    const commands = new Map<string, any>()
+    commands.set('who', { run: (c: any) => ({ meta: c.meta ?? null, seen: c.var.seen ?? null }) })
+    const envelope = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    }
+    const call = (id: number, _meta: Record<string, unknown>) => ({
+      id,
+      method: 'tools/call',
+      params: { name: 'who', arguments: {}, _meta },
+    })
+    const responses = await mcpSession(
+      commands,
+      [call(1, { ...envelope, callId: 'c1' }), call(2, envelope)],
+      {
+        middlewares: [
+          async (c: any, next: () => Promise<void>) => {
+            c.set('seen', c.meta?.callId)
+            await next()
+          },
+        ],
+      },
+    )
+    const texts = responses.sort((a, b) => a.id - b.id).map((r) => r.result.content[0].text)
+    expect(texts).toEqual(['{"meta":{"callId":"c1"},"seen":"c1"}', '{"meta":null,"seen":null}'])
+  })
+
   test('serves 2026-07-28 requests after server/discover without initialize', async () => {
     const _meta = {
       'io.modelcontextprotocol/protocolVersion': '2026-07-28',

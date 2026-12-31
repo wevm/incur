@@ -79,6 +79,9 @@ class Context(Generic[A, O, E, V, G]):
     """The CLI version."""
     request: Request | None = None
     """The HTTP request, when the command runs over HTTP or HTTP MCP."""
+    meta: dict[str, Json] | None = None
+    """The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's
+    own `io.modelcontextprotocol/*` envelope keys. `None` elsewhere."""
     elicit: Elicit = field(default_factory=Elicit)
     """Asks the MCP client's user for input while the command runs as a 2026-07-28 tool."""
 
@@ -124,6 +127,9 @@ class MiddlewareContext(Generic[V, CE, G]):
     """The CLI version."""
     request: Request | None = None
     """The HTTP request, when the command runs over HTTP or HTTP MCP."""
+    meta: dict[str, Json] | None = None
+    """The `_meta` of the MCP `tools/call` request the command runs for, without the protocol's
+    own `io.modelcontextprotocol/*` envelope keys. `None` elsewhere."""
 
     def __class_getitem__(cls, params: object) -> Any:
         """Fills omitted parameters with `Any`."""
@@ -350,6 +356,7 @@ async def _invoke(
             var=c.var,
             version=c.version,
             request=c.request,
+            meta=c.meta,
             elicit=elicit,
         )
         result = handler(context)

@@ -73,6 +73,20 @@ def meta_of(params: Json) -> dict[str, Json]:
     return _meta(params) or {}
 
 
+def command_meta(params: Json) -> dict[str, Json] | None:
+    """The `_meta` commands receive, as the SDK hands it to tools.
+
+    Drops the reserved envelope keys and puts `progressToken` first. `None` when it held only
+    reserved keys.
+    """
+    meta = _meta(params)
+    if not meta:
+        return meta
+    kept = {k: v for k, v in meta.items() if k not in _RESERVED}
+    ordered = {k: kept[k] for k in ("progressToken",) if k in kept} | kept
+    return ordered or None
+
+
 def has_claim(params: Json) -> bool:
     """Whether a message's params name a protocol version in `_meta`."""
     meta = _meta(params)

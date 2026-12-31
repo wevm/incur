@@ -34,6 +34,7 @@ test('without schemas, run receives empty objects', () => {
       expectTypeOf(c.args).toEqualTypeOf<{}>()
       expectTypeOf(c.options).toEqualTypeOf<{}>()
       expectTypeOf(c.request).toEqualTypeOf<Request | undefined>()
+      expectTypeOf(c.meta).toEqualTypeOf<Record<string, unknown> | undefined>()
       return { pong: true }
     },
   })

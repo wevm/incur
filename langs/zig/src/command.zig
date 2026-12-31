@@ -129,6 +129,9 @@ pub fn Context(comptime input: Input) type {
         version: ?[]const u8,
         /// The HTTP request when the command runs through `Cli.fetch`, or null.
         request: ?*const http.Request,
+        /// The `_meta` of the MCP `tools/call` request the command runs for, without the
+        /// protocol's own `io.modelcontextprotocol/*` envelope keys, or null elsewhere.
+        meta: ?Value = null,
         /// The failure slot `fail` writes.
         failure: *Failure,
         /// Elicitation for a 2026-07-28 MCP tool call, or null elsewhere.
@@ -294,6 +297,8 @@ pub const Invocation = struct {
     version: ?[]const u8,
     /// The HTTP request, or null.
     request: ?*const http.Request = null,
+    /// The MCP request's `_meta`, or null.
+    meta: ?Value = null,
     /// The failure slot.
     failure: *Failure,
     /// Elicitation for a 2026-07-28 MCP tool call, or null elsewhere.
@@ -363,6 +368,7 @@ pub fn contextOf(comptime Ctx: type, i: *const Invocation, args: Ctx.declared.ar
         .vars = i.vars,
         .version = i.version,
         .request = i.request,
+        .meta = i.meta,
         .failure = i.failure,
         .elicitation = i.elicitation,
     };
@@ -540,6 +546,9 @@ pub const MiddlewareContext = struct {
     version: ?[]const u8,
     /// The HTTP request when the command runs through `Cli.fetch`, or null.
     request: ?*const http.Request = null,
+    /// The `_meta` of the MCP `tools/call` request the command runs for, without the
+    /// protocol's own `io.modelcontextprotocol/*` envelope keys, or null elsewhere.
+    meta: ?Value = null,
     /// The failure slot `fail` writes.
     failure: *Failure,
 

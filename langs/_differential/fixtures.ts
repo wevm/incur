@@ -1346,6 +1346,10 @@ const ask = Cli.create('ask', {
       return { name: `${answer.content.title} ${answer.content.name}` }
     },
   })
+  .command('meta', {
+    description: "Read the request's `_meta`",
+    run: (c) => ({ meta: c.meta ?? null }),
+  })
   .command('watch', {
     description: 'Ask while streaming',
     async *run(c) {

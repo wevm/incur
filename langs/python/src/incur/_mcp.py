@@ -346,6 +346,9 @@ def _check_headers(name: str, headers: dict[str, str], properties: dict[str, Jso
 #: The `c.elicit` of the tool call being answered.
 _ELICIT: contextvars.ContextVar[Elicit | None] = contextvars.ContextVar("elicit", default=None)
 
+#: The `c.meta` of the tool call being answered.
+_META: contextvars.ContextVar[dict[str, Json] | None] = contextvars.ContextVar("meta", default=None)
+
 #: Methods that may answer `input_required`, and so check an echoed `requestState`.
 _INPUT_REQUIRED = ("tools/call", "prompts/get", "resources/read")
 
@@ -387,6 +390,7 @@ async def call_tool(
             return {"content": [_text(_js.stringify(body))], "isError": True}
 
     context = spec_context(spec, tool.name, globals_, request)
+    context.meta = _META.get()
 
     def parse() -> tuple[dict[str, Json], dict[str, Json], dict[str, Json]]:
         arg_keys = {f.name for f in command.args.fields} if command.args else set[str]()
@@ -947,6 +951,7 @@ class Server:
                     meta.get(_mcp_modern.CAPABILITIES_KEY) if isinstance(meta, dict) else None
                 )
                 _ELICIT.set(Elicit(capabilities, responses(params), mcp=modern))
+                _META.set(_mcp_modern.command_meta(params))
                 result = await self.call(params, progress, request)
             elif self.features.handles(method):
                 result = self.features.answer(method, params)
