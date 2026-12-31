@@ -134,7 +134,7 @@ node tools/unicode_tables.mjs > src/unicode.zig && zig fmt src/unicode.zig   # r
 
 ## Blood
 
-Requires Blood 0.0.28, pinned in `workspace.blood`, Clang, and `musl-dev`. CI and releases use the build of the
+Requires Blood 0.0.29, pinned in `workspace.blood`, Clang, and `musl-dev`. CI and releases use the build of the
 [wevm fork](https://github.com/wevm/blood) that `.blood-release` names.
 
 ```sh
