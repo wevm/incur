@@ -5,7 +5,7 @@ runs:
   using: 'composite'
   steps:
     - name: Install dependencies
-      uses: wevm/actions/.github/actions/pnpm@e0e99cfdac7c74eadc3ee7281015c0bf0496d6ac # v1.0.4
+      uses: wevm/actions/.github/actions/pnpm@a48ae01b0813ecd847b1edfaaff27c7271c9a6fb # v1.0.6
       with:
         node-version: '24.22.1'
         skip-cache: 'true'
