@@ -1,5 +1,12 @@
 # incur
 
+## 0.14.2
+
+### Patch Changes
+
+- 936c09e: Fixed Blood programs for macOS that `incur build` links with Zig. Programs compiled with a Blood build from after 0.0.29 did not start.
+- 936c09e: Moved the Blood port to Blood 0.0.30. Blood CLIs that use incur now need that compiler.
+
 ## 0.14.1
 
 ### Patch Changes

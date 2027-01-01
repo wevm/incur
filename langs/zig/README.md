@@ -39,7 +39,7 @@
 Requires Zig 0.17.1.
 
 ```sh
-zig fetch --save https://github.com/wevm/incur/releases/download/incur@0.14.1/incur-zig-0.14.1.tar.gz
+zig fetch --save https://github.com/wevm/incur/releases/download/incur@0.14.2/incur-zig-0.14.2.tar.gz
 ```
 
 ```zig
