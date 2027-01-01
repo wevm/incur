@@ -55,6 +55,7 @@
 - **Compare every language with TypeScript** — a language in `incur build` has a fixture in `langs/_binaries`, and `compare.ts` checks its release files, installer, program, and errors.
 - **Release every language with one action** — `release_tag` or the TypeScript default names a release that exists and gets the files; other languages create theirs from a draft, or skip a released version. No existing file or release changes.
 - **Cross-compile with Zig** — Zig carries the system libraries of macOS and Linux, so one Linux computer builds every target: Blood through the script in `binaryBlood.ts`, Rust through `cargo-zigbuild`. Only a Mac builds its own programs without it.
+- **Run cross-compiled macOS programs on a Mac** — Zig links some programs that no Mac starts: `segment$start$__TEXT` adds a second `__TEXT` segment, so the script in `binaryBlood.ts` renames it. Only the `built on Linux` CI jobs run these programs.
 - **Match the promised CPU** — `baseline` assets must start without AVX2, so override a compiler that defaults to it.
 - **Install musl runtime libraries** — Bun musl executables require `libstdc++` and `libgcc`; install both before Alpine smoke tests.
 - **Test spaced version overrides** — command-local `--version <value>` must not be consumed as the root boolean `--version` flag.
@@ -69,7 +70,7 @@
 - **Rust gate** — `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` (also with `--features incur/client` and `--no-default-features`, alone and combined), `cargo test --workspace --no-default-features`, and `cargo llvm-cov --workspace --fail-uncovered-lines 0` in `langs/rust`.
 - **Python gate** — `uv run ruff check`, `uv run ruff format --check`, `uv run pyright` (strict), and `uv run coverage erase && uv run coverage run -m pytest && uv run coverage report` (100% branch coverage; erase first, since stale `.coverage.*` files from subprocess runs otherwise merge in) in `langs/python`.
 - **Zig gate** — `zig fmt --check .`, `zig build test`, and `zig build coverage` (kcov, 100% of `src/` lines) in `langs/zig`, on Zig 0.17.1. No `test` blocks in `src/`; README programs run in `zig build test`, as child processes that coverage traces under kcov.
-- **Blood gate** — `blood check`, `blood lint` (no warnings; advice may stay), `blood test`, and `node langs/blood/scripts/readme.ts` in `langs/blood`, then `node --import tsx langs/_differential/compare.ts <case binary>`. Blood 0.0.29 has no formatter or coverage command.
+- **Blood gate** — `blood check`, `blood lint` (no warnings; advice may stay), `blood test`, and `node langs/blood/scripts/readme.ts` in `langs/blood`, then `node --import tsx langs/_differential/compare.ts <case binary>`. Blood 0.0.30 has no formatter or coverage command.
 - **Benchmark the ports together** — run `bench/ports.ts` before and after a change meant to make a port faster, and quote its numbers instead of estimating.
 - **Package READMEs mirror the root** — each port's README is a concise version of the root README (header, Features, Install, Usage, Walkthrough, License) with tested examples; development commands live in `langs/CONTRIBUTING.md`.
 - **No unpaired surrogates in cases** — JavaScript strings can hold them; Rust, Python, and Zig strings cannot, so the suite never compares them.
