@@ -121,15 +121,28 @@ async function writeToolchain(options: Project.CompileOptions): Promise<Record<s
 /** Returns a script that takes the arguments of Clang from Blood, and runs Zig for one target. */
 function compilerScript(triple: string, directory: string): string {
   return `#!/bin/sh
+target=${triple}
 case " $* " in
-  # Zig passes these to its Clang unchanged.
-  *' -c '*.ll' '*) exec zig clang "$@" ;;
+  # Zig passes these to its Clang unchanged, except for one symbol of macOS programs. Blood finds the
+  # program's header through it, but Zig's linker adds a second __TEXT segment for it, and no Mac
+  # starts such a program. The other name has the same address.
+  *' -c '*.ll' '*)
+    case $target in *-linux-*) exec zig clang "$@" ;; esac
+    for arg do
+      shift
+      case $arg in
+        *.ll) input=$arg ;;
+        --) ;;
+        *) set -- "$@" "$arg" ;;
+      esac
+    done
+    sed 's/segment\\$start\\$__TEXT/__mh_execute_header/g' "$input" | exec zig clang "$@" -x ir -
+    exit ;;
   *' -c '*) command=compile ;;
   *' -o '*) command=link ;;
   *) exec zig clang "$@" ;;
 esac
 
-target=${triple}
 next=
 for arg do
   shift

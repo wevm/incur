@@ -788,6 +788,14 @@ describe('Blood', () => {
     await expect(
       clang('linux-x64-musl-baseline', [...linux, '@app.rsp', '-Xlinker', 'x', '-lm', '-o', 'app']),
     ).resolves.toBe('cc -target x86_64-linux-musl -o app -static @app.rsp -lm')
+    // macOS refuses a program with the second __TEXT segment that Zig adds for the first symbol.
+    await writeFile(join(bin, 'zig'), '#!/bin/sh\nprintf "%s\\n" "$*"\ncat\n', { mode: 0o755 })
+    const ir = join(directory, 'a.ll')
+    await writeFile(ir, '@"\\01segment$start$__TEXT" = external hidden global i8\n')
+    await expect(clang('darwin-arm64', ['-c', '-o', 'a.o', '--', ir])).resolves.toBe(
+      'clang -c -o a.o -x ir -\n@"\\01__mh_execute_header" = external hidden global i8',
+    )
+    await writeFile(join(bin, 'zig'), '#!/bin/sh\nprintf "%s\\n" "$*"\n', { mode: 0o755 })
     await expect(clang('darwin-x64', [...mac, '@app.rsp'])).resolves.toBe(
       'build-exe -target x86_64-macos.15.0 -lc -dead_strip -fstrip --entitlements <entitlements> -femit-bin=app <align> @app.rsp',
     )

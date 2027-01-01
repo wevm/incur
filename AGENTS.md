@@ -55,6 +55,7 @@
 - **Compare every language with TypeScript** — a language in `incur build` has a fixture in `langs/_binaries`, and `compare.ts` checks its release files, installer, program, and errors.
 - **Release every language with one action** — `release_tag` or the TypeScript default names a release that exists and gets the files; other languages create theirs from a draft, or skip a released version. No existing file or release changes.
 - **Cross-compile with Zig** — Zig carries the system libraries of macOS and Linux, so one Linux computer builds every target: Blood through the script in `binaryBlood.ts`, Rust through `cargo-zigbuild`. Only a Mac builds its own programs without it.
+- **Run cross-compiled macOS programs on a Mac** — Zig links some programs that no Mac starts: `segment$start$__TEXT` adds a second `__TEXT` segment, so the script in `binaryBlood.ts` renames it. Only the `built on Linux` CI jobs run these programs.
 - **Match the promised CPU** — `baseline` assets must start without AVX2, so override a compiler that defaults to it.
 - **Install musl runtime libraries** — Bun musl executables require `libstdc++` and `libgcc`; install both before Alpine smoke tests.
 - **Test spaced version overrides** — command-local `--version <value>` must not be consumed as the root boolean `--version` flag.
