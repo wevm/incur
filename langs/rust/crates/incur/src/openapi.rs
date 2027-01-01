@@ -354,6 +354,61 @@ struct Op {
     route: String,
 }
 
+/// Copies Path Item parameters onto an operation. An operation parameter with the same `name`
+/// and `in` replaces the Path Item parameter; the same name in a different location stays distinct.
+fn apply_path_item_parameters(document: &Value, op: &mut Op) {
+    let item = document
+        .get("paths")
+        .and_then(|paths| paths.get(&op.path))
+        .unwrap_or(&Value::Null);
+    let shared = item
+        .get("parameters")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if shared.is_empty() {
+        return;
+    }
+    let own = op
+        .operation
+        .get("parameters")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(operation) = op.operation.as_object_mut() {
+        operation.insert("parameters".into(), merge_parameters(&shared, &own).into());
+    }
+}
+
+/// Merges Path Item parameters with operation parameters, keyed by `name` and `in`.
+fn merge_parameters(shared: &[Value], own: &[Value]) -> Vec<Value> {
+    let mut merged = Vec::new();
+    let mut index = IndexMap::<(String, String), usize>::new();
+    let mut add = |parameter: &Value, overwrite: bool| {
+        if !parameter.is_object() {
+            return;
+        }
+        let name = parameter.get("name").and_then(Value::as_str).unwrap_or("");
+        let location = parameter.get("in").and_then(Value::as_str).unwrap_or("");
+        let key = (name.to_owned(), location.to_owned());
+        if let Some(&existing) = index.get(&key) {
+            if overwrite {
+                merged[existing] = parameter.clone();
+            }
+            return;
+        }
+        index.insert(key, merged.len());
+        merged.push(parameter.clone());
+    };
+    for parameter in shared {
+        add(parameter, false);
+    }
+    for parameter in own {
+        add(parameter, true);
+    }
+    merged
+}
+
 /// HTTP methods OpenAPI path items hold.
 const METHODS: [&str; 8] = [
     "delete", "get", "head", "options", "patch", "post", "put", "trace",
@@ -413,6 +468,9 @@ fn generate(
     }
     if config.versions == Versions::Latest {
         operations = latest(operations);
+    }
+    for op in &mut operations {
+        apply_path_item_parameters(&resolved, op);
     }
     let (parents, counts) = namespace_info(&operations);
     if config.compact {

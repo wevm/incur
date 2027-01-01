@@ -591,6 +591,18 @@ const petSpec = {
         description: 'Max results',
         schema: { type: 'integer', minimum: 1, maximum: 50 },
       },
+      ReportId: {
+        name: 'reportId',
+        in: 'path',
+        required: true,
+        schema: { type: 'string' },
+      },
+      Period: {
+        name: 'period',
+        in: 'query',
+        required: true,
+        schema: { type: 'string' },
+      },
     },
   },
   paths: {
@@ -661,6 +673,54 @@ const petSpec = {
           { name: 'page', in: 'query', schema: { type: ['boolean', 'integer', 'string'] } },
         ],
       },
+    },
+    '/reports/{reportId}': {
+      parameters: [
+        { name: 'reportId', in: 'path', required: true, schema: { type: 'string' } },
+        { name: 'period', in: 'query', required: true, schema: { type: 'string' } },
+        { name: 'period', in: 'query', required: false, schema: { type: 'string' } },
+        null,
+        { name: 'X-Report', in: 'header', schema: { type: 'string' } },
+      ],
+      get: { operationId: 'getReport', summary: 'Get a report' },
+    },
+    '/reports/{reportId}/detail': {
+      parameters: [
+        {
+          name: 'reportId',
+          in: 'path',
+          required: true,
+          description: 'Shared report id',
+          schema: { type: 'string' },
+        },
+        {
+          name: 'period',
+          in: 'query',
+          required: true,
+          description: 'Shared period',
+          schema: { type: 'string' },
+        },
+      ],
+      get: {
+        operationId: 'getReportDetail',
+        summary: 'Get report detail',
+        parameters: [
+          {
+            name: 'period',
+            in: 'query',
+            description: 'Override period',
+            schema: { type: 'string' },
+          },
+          { name: 'reportId', in: 'query', schema: { type: 'string' } },
+        ],
+      },
+    },
+    '/tokens/{reportId}': {
+      parameters: [
+        { $ref: '#/components/parameters/ReportId' },
+        { $ref: '#/components/parameters/Period' },
+      ],
+      get: { operationId: 'getToken', summary: 'Get a token' },
     },
     '/v1/users': { get: { operationId: 'listUsersV1', summary: 'List users (v1)' } },
     '/v2/users': { get: { operationId: 'listUsersV2', summary: 'List users (v2)' } },

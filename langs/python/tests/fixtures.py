@@ -1094,7 +1094,19 @@ PET_SPEC: Data = {
                 "in": "query",
                 "description": "Max results",
                 "schema": {"type": "integer", "minimum": 1, "maximum": 50},
-            }
+            },
+            "ReportId": {
+                "name": "reportId",
+                "in": "path",
+                "required": True,
+                "schema": {"type": "string"},
+            },
+            "Period": {
+                "name": "period",
+                "in": "query",
+                "required": True,
+                "schema": {"type": "string"},
+            },
         },
     },
     "paths": {
@@ -1186,6 +1198,54 @@ PET_SPEC: Data = {
                     },
                 ],
             }
+        },
+        "/reports/{reportId}": {
+            "parameters": [
+                {"name": "reportId", "in": "path", "required": True, "schema": {"type": "string"}},
+                {"name": "period", "in": "query", "required": True, "schema": {"type": "string"}},
+                {"name": "period", "in": "query", "required": False, "schema": {"type": "string"}},
+                None,
+                {"name": "X-Report", "in": "header", "schema": {"type": "string"}},
+            ],
+            "get": {"operationId": "getReport", "summary": "Get a report"},
+        },
+        "/reports/{reportId}/detail": {
+            "parameters": [
+                {
+                    "name": "reportId",
+                    "in": "path",
+                    "required": True,
+                    "description": "Shared report id",
+                    "schema": {"type": "string"},
+                },
+                {
+                    "name": "period",
+                    "in": "query",
+                    "required": True,
+                    "description": "Shared period",
+                    "schema": {"type": "string"},
+                },
+            ],
+            "get": {
+                "operationId": "getReportDetail",
+                "summary": "Get report detail",
+                "parameters": [
+                    {
+                        "name": "period",
+                        "in": "query",
+                        "description": "Override period",
+                        "schema": {"type": "string"},
+                    },
+                    {"name": "reportId", "in": "query", "schema": {"type": "string"}},
+                ],
+            },
+        },
+        "/tokens/{reportId}": {
+            "parameters": [
+                {"$ref": "#/components/parameters/ReportId"},
+                {"$ref": "#/components/parameters/Period"},
+            ],
+            "get": {"operationId": "getToken", "summary": "Get a token"},
         },
         "/v1/users": {"get": {"operationId": "listUsersV1", "summary": "List users (v1)"}},
         "/v2/users": {"get": {"operationId": "listUsersV2", "summary": "List users (v2)"}},
